@@ -9,9 +9,9 @@
 #include <unistd.h>
 
 #if defined(SPINLOCK_DEBUG)
-# include <fcntl.h>
-# include <signal.h>
-# include <sys/wait.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/wait.h>
 #endif
 
 #include "spinlock.h"
@@ -23,9 +23,9 @@
 #define CHECK_PARK_FORCING_BACKOFF_MAX_NS 8
 
 #if defined(SPINLOCK_DEBUG)
-# define DEBUG_STATE_TEXT "on"
+#define DEBUG_STATE_TEXT "on"
 #else
-# define DEBUG_STATE_TEXT "off"
+#define DEBUG_STATE_TEXT "off"
 #endif
 
 struct contended_lock_pair {
@@ -35,16 +35,16 @@ struct contended_lock_pair {
 };
 
 struct overlap_probe {
-    long long protected_counter;
-    char counter_padding[CACHE_LINE_SIZE - sizeof(long long)];
+    size_t protected_counter;
+    char counter_padding[CACHE_LINE_SIZE - sizeof(size_t)];
     size_t threads_inside_critical_section;
     size_t overlap_violation_count;
     size_t misaligned_node_count;
     char probe_padding[CACHE_LINE_SIZE - (3 * sizeof(size_t))];
 } __attribute__((aligned(CACHE_LINE_SIZE)));
 
-typedef void (*lock_callback)(struct contended_lock_pair *const mut_locks,
-                              struct mcs_node *const mut_node_a, struct mcs_node *const mut_node_b);
+typedef void (*lock_callback)(struct contended_lock_pair *mut_locks,
+                              struct mcs_node *mut_node_a, struct mcs_node *mut_node_b);
 
 struct contended_worker_args {
     struct contended_lock_pair *locks;
@@ -53,6 +53,12 @@ struct contended_worker_args {
     size_t iterations;
     lock_callback acquire;
     lock_callback release;
+};
+
+struct backoff_step {
+    int backoff_ns;
+    int backoff_max_ns;
+    int expected_ns;
 };
 
 #if defined(SPINLOCK_DEBUG)
@@ -68,24 +74,24 @@ static size_t gs_passed_check_count = 0;
 static size_t gs_check_thread_count = CHECK_MAX_THREAD_COUNT;
 static size_t gs_check_iterations_per_thread = CHECK_ITERATIONS_PER_THREAD;
 
-static void report_pass(const char *const check_name)
+static void report_pass(const char *check_name)
 {
     ++gs_passed_check_count;
     printf("[PASS] %s\n", check_name);
 }
 
-static void report_fail(const char *const check_name, const char *const detail)
+static void report_fail(const char *check_name, const char *detail)
 {
     ++gs_failed_check_count;
     printf("[FAIL] %s: %s\n", check_name, detail);
 }
 
-static void report_skip(const char *const check_name, const char *const reason)
+static void report_skip(const char *check_name, const char *reason)
 {
     printf("[SKIP] %s: %s\n", check_name, reason);
 }
 
-static void probe_enter_critical_section(struct overlap_probe *const mut_probe)
+static void probe_enter_critical_section(struct overlap_probe *mut_probe)
 {
     const size_t previously_inside = __atomic_fetch_add(&mut_probe->threads_inside_critical_section,
                                                         1, __ATOMIC_ACQ_REL);
@@ -95,7 +101,7 @@ static void probe_enter_critical_section(struct overlap_probe *const mut_probe)
     mut_probe->protected_counter += 1;
 }
 
-static void probe_leave_critical_section(struct overlap_probe *const mut_probe)
+static void probe_leave_critical_section(struct overlap_probe *mut_probe)
 {
     for (size_t pause_index = 0; pause_index < CHECK_HOLD_PAUSE_COUNT; ++pause_index) {
         cpu_relax();
@@ -103,83 +109,83 @@ static void probe_leave_critical_section(struct overlap_probe *const mut_probe)
     __atomic_fetch_sub(&mut_probe->threads_inside_critical_section, 1, __ATOMIC_ACQ_REL);
 }
 
-static void acquire_ttas(struct contended_lock_pair *const mut_locks,
-                         struct mcs_node *const mut_node_a, struct mcs_node *const mut_node_b)
+static void acquire_ttas(struct contended_lock_pair *mut_locks,
+                         struct mcs_node *mut_node_a, struct mcs_node *mut_node_b)
 {
     spin_lock_ttas(&mut_locks->ttas_lock);
 }
 
-static void acquire_ttas_park(struct contended_lock_pair *const mut_locks,
-                              struct mcs_node *const mut_node_a, struct mcs_node *const mut_node_b)
+static void acquire_ttas_park(struct contended_lock_pair *mut_locks,
+                              struct mcs_node *mut_node_a, struct mcs_node *mut_node_b)
 {
     spin_lock_ttas_park(&mut_locks->ttas_lock);
 }
 
-static void release_ttas(struct contended_lock_pair *const mut_locks,
-                         struct mcs_node *const mut_node_a, struct mcs_node *const mut_node_b)
+static void release_ttas(struct contended_lock_pair *mut_locks,
+                         struct mcs_node *mut_node_a, struct mcs_node *mut_node_b)
 {
     spin_unlock_ttas(&mut_locks->ttas_lock);
 }
 
-static void acquire_mcs_wrapper(struct contended_lock_pair *const mut_locks,
-                                struct mcs_node *const mut_node_a,
-                                struct mcs_node *const mut_node_b)
+static void acquire_mcs_wrapper(struct contended_lock_pair *mut_locks,
+                                struct mcs_node *mut_node_a,
+                                struct mcs_node *mut_node_b)
 {
     spin_lock_mcs(&mut_locks->mcs_outer_lock);
 }
 
-static void release_mcs_wrapper(struct contended_lock_pair *const mut_locks,
-                                struct mcs_node *const mut_node_a,
-                                struct mcs_node *const mut_node_b)
+static void release_mcs_wrapper(struct contended_lock_pair *mut_locks,
+                                struct mcs_node *mut_node_a,
+                                struct mcs_node *mut_node_b)
 {
     spin_unlock_mcs(&mut_locks->mcs_outer_lock);
 }
 
-static void acquire_mcs_explicit_node(struct contended_lock_pair *const mut_locks,
-                                      struct mcs_node *const mut_node_a,
-                                      struct mcs_node *const mut_node_b)
+static void acquire_mcs_explicit_node(struct contended_lock_pair *mut_locks,
+                                      struct mcs_node *mut_node_a,
+                                      struct mcs_node *mut_node_b)
 {
     spin_lock_mcs_node(&mut_locks->mcs_outer_lock, mut_node_a);
 }
 
-static void release_mcs_explicit_node(struct contended_lock_pair *const mut_locks,
-                                      struct mcs_node *const mut_node_a,
-                                      struct mcs_node *const mut_node_b)
+static void release_mcs_explicit_node(struct contended_lock_pair *mut_locks,
+                                      struct mcs_node *mut_node_a,
+                                      struct mcs_node *mut_node_b)
 {
     spin_unlock_mcs_node(&mut_locks->mcs_outer_lock, mut_node_a);
 }
 
-static void acquire_mcs_nested(struct contended_lock_pair *const mut_locks,
-                               struct mcs_node *const mut_node_a,
-                               struct mcs_node *const mut_node_b)
+static void acquire_mcs_nested(struct contended_lock_pair *mut_locks,
+                               struct mcs_node *mut_node_a,
+                               struct mcs_node *mut_node_b)
 {
     spin_lock_mcs_node(&mut_locks->mcs_outer_lock, mut_node_a);
     spin_lock_mcs_node(&mut_locks->mcs_inner_lock, mut_node_b);
 }
 
-static void release_mcs_nested(struct contended_lock_pair *const mut_locks,
-                               struct mcs_node *const mut_node_a,
-                               struct mcs_node *const mut_node_b)
+static void release_mcs_nested(struct contended_lock_pair *mut_locks,
+                               struct mcs_node *mut_node_a,
+                               struct mcs_node *mut_node_b)
 {
     spin_unlock_mcs_node(&mut_locks->mcs_inner_lock, mut_node_b);
     spin_unlock_mcs_node(&mut_locks->mcs_outer_lock, mut_node_a);
 }
 
-static void acquire_broken_no_op(struct contended_lock_pair *const mut_locks,
-                                 struct mcs_node *const mut_node_a,
-                                 struct mcs_node *const mut_node_b)
+static void acquire_broken_no_op(struct contended_lock_pair *mut_locks,
+                                 struct mcs_node *mut_node_a,
+                                 struct mcs_node *mut_node_b)
 {
 }
 
-static void release_broken_no_op(struct contended_lock_pair *const mut_locks,
-                                 struct mcs_node *const mut_node_a,
-                                 struct mcs_node *const mut_node_b)
+static void release_broken_no_op(struct contended_lock_pair *mut_locks,
+                                 struct mcs_node *mut_node_a,
+                                 struct mcs_node *mut_node_b)
 {
 }
 
-static void *run_contended_worker(void *const mut_arg)
+static void *run_contended_worker(void *mut_arg)
 {
-    const struct contended_worker_args *const args = mut_arg;
+    const struct contended_worker_args *args = mut_arg;
     struct mcs_node node_a = { 0 };
     struct mcs_node node_b = { 0 };
 
@@ -199,8 +205,8 @@ static void *run_contended_worker(void *const mut_arg)
     return NULL;
 }
 
-static void run_contended_check(const char *const check_name, const lock_callback acquire,
-                                const lock_callback release, int is_overlap_expected)
+static void run_contended_check(const char *check_name, lock_callback acquire,
+                                lock_callback release, int is_overlap_expected)
 {
     struct contended_lock_pair locks;
     struct overlap_probe probe = { 0 };
@@ -240,8 +246,6 @@ static void run_contended_check(const char *const check_name, const lock_callbac
     }
     pthread_barrier_destroy(&start_barrier);
 
-    long long expected_counter = (long long)gs_check_iterations_per_thread *
-                                 (long long)gs_check_thread_count;
     char detail[256];
 
     if (probe.misaligned_node_count != 0) {
@@ -264,8 +268,11 @@ static void run_contended_check(const char *const check_name, const lock_callbac
         report_fail(check_name, detail);
         return;
     }
+
+    const size_t expected_counter = gs_check_iterations_per_thread * gs_check_thread_count;
+
     if (probe.protected_counter != expected_counter) {
-        snprintf(detail, sizeof(detail), "protected counter %lld, expected %lld",
+        snprintf(detail, sizeof(detail), "protected counter %zu, expected %zu",
                  probe.protected_counter, expected_counter);
         report_fail(check_name, detail);
         return;
@@ -283,7 +290,7 @@ static void run_contended_check(const char *const check_name, const lock_callbac
 
 static void check_ttas_uncontended_state_transitions(void)
 {
-    const char *const check_name = "ttas uncontended lock/unlock toggles is_locked";
+    const char *check_name = "ttas uncontended lock/unlock toggles is_locked";
     struct spinlock_ttas lock;
 
     spin_init_ttas(&lock);
@@ -314,7 +321,7 @@ static void check_ttas_uncontended_state_transitions(void)
 
 static void check_ttas_cas_fails_while_held(void)
 {
-    const char *const check_name = "ttas cas fails while the lock is held";
+    const char *check_name = "ttas cas fails while the lock is held";
     struct spinlock_ttas lock;
 
     spin_init_ttas(&lock);
@@ -341,7 +348,7 @@ static void check_ttas_cas_fails_while_held(void)
 
 static void check_mcs_uncontended_state_transitions(void)
 {
-    const char *const check_name = "mcs uncontended lock/unlock maintains queue_tail";
+    const char *check_name = "mcs uncontended lock/unlock maintains queue_tail";
     struct spinlock_mcs lock;
     struct mcs_node explicit_node = { 0 };
 
@@ -381,7 +388,7 @@ static void check_mcs_uncontended_state_transitions(void)
 
 static void check_mcs_two_locks_two_nodes_same_thread(void)
 {
-    const char *const check_name = "mcs one thread holds two locks through two explicit nodes";
+    const char *check_name = "mcs one thread holds two locks through two explicit nodes";
     struct spinlock_mcs lock_a;
     struct spinlock_mcs lock_b;
     struct mcs_node node_a = { 0 };
@@ -405,9 +412,9 @@ static void check_mcs_two_locks_two_nodes_same_thread(void)
     report_pass(check_name);
 }
 
-static void *run_mcs_helper_thread(void *const mut_arg)
+static void *run_mcs_helper_thread(void *mut_arg)
 {
-    struct spinlock_mcs *const lock = mut_arg;
+    struct spinlock_mcs *lock = mut_arg;
 
     spin_lock_mcs(lock);
     spin_unlock_mcs(lock);
@@ -416,7 +423,7 @@ static void *run_mcs_helper_thread(void *const mut_arg)
 
 static void check_mcs_wrapper_node_is_per_thread(void)
 {
-    const char *const check_name = "mcs wrapper node is thread-local, another thread queues behind it";
+    const char *check_name = "mcs wrapper node is thread-local, another thread queues behind it";
     struct spinlock_mcs lock;
     pthread_t helper_thread;
 
@@ -455,38 +462,43 @@ static void check_mcs_wrapper_node_is_per_thread(void)
     report_pass(check_name);
 }
 
-static void check_backoff_cap_boundaries(void)
+static void check_backoff_window_growth(void)
 {
-    const char *const check_name = "ttas backoff survives extreme cap values";
-    struct spinlock_ttas lock;
-    const int saved_backoff_min_ns = g_conf_backoff_min_ns;
-    const int saved_backoff_max_ns = g_conf_backoff_max_ns;
+    const char *check_name = "ttas backoff doubles to the cap without int overflow";
+    static const struct backoff_step s_backoff_steps[] = {
+        { .backoff_ns = 32, .backoff_max_ns = 1024, .expected_ns = 64 },
+        { .backoff_ns = 512, .backoff_max_ns = 1024, .expected_ns = 1024 },
+        { .backoff_ns = 1024, .backoff_max_ns = 1024, .expected_ns = 1024 },
+        { .backoff_ns = 600, .backoff_max_ns = 1000, .expected_ns = 1000 },
+        { .backoff_ns = 1, .backoff_max_ns = 1, .expected_ns = 1 },
+        { .backoff_ns = 16, .backoff_max_ns = 4, .expected_ns = 4 },
+        { .backoff_ns = INT_MAX / 2, .backoff_max_ns = INT_MAX, .expected_ns = (INT_MAX / 2) * 2 },
+        { .backoff_ns = (INT_MAX / 2) + 1, .backoff_max_ns = INT_MAX, .expected_ns = INT_MAX },
+        { .backoff_ns = INT_MAX, .backoff_max_ns = INT_MAX, .expected_ns = INT_MAX },
+    };
 
-    spin_init_ttas(&lock);
+    const size_t step_count = sizeof(s_backoff_steps) / sizeof(s_backoff_steps[0]);
 
-    g_conf_backoff_min_ns = 1;
-    g_conf_backoff_max_ns = 1;
-    spin_lock_ttas(&lock);
-    spin_unlock_ttas(&lock);
+    for (size_t step_index = 0; step_index < step_count; ++step_index) {
+        const struct backoff_step *step = &s_backoff_steps[step_index];
+        const int next_backoff_ns = ttas_compute_next_backoff_ns(step->backoff_ns,
+                                                                 step->backoff_max_ns);
 
-    g_conf_backoff_min_ns = INT_MAX;
-    g_conf_backoff_max_ns = INT_MAX;
-    spin_lock_ttas(&lock);
-    spin_unlock_ttas(&lock);
+        if (next_backoff_ns != step->expected_ns) {
+            char detail[256];
 
-    g_conf_backoff_min_ns = 16;
-    g_conf_backoff_max_ns = 4;
-    spin_lock_ttas(&lock);
-    spin_unlock_ttas(&lock);
-
-    g_conf_backoff_min_ns = saved_backoff_min_ns;
-    g_conf_backoff_max_ns = saved_backoff_max_ns;
+            snprintf(detail, sizeof(detail), "window %d ns, cap %d ns: next %d ns, expected %d ns",
+                     step->backoff_ns, step->backoff_max_ns, next_backoff_ns, step->expected_ns);
+            report_fail(check_name, detail);
+            return;
+        }
+    }
     report_pass(check_name);
 }
 
 static void check_struct_layout(void)
 {
-    const char *const check_name = "lock and node types each occupy exactly one aligned cache line";
+    const char *check_name = "lock and node types each occupy exactly one aligned cache line";
 
     if (sizeof(struct spinlock_ttas) != CACHE_LINE_SIZE ||
         sizeof(struct spinlock_mcs) != CACHE_LINE_SIZE ||
@@ -537,18 +549,21 @@ static void perform_misuse(enum misuse_kind kind)
     switch (kind) {
     case MISUSE_TTAS_UNLOCK_NOT_HELD:
         spin_unlock_ttas(&ttas_lock);
-        break;
+        return;
     case MISUSE_MCS_UNLOCK_EMPTY_QUEUE:
         spin_unlock_mcs_node(&mcs_lock_a, &explicit_node);
-        break;
+        return;
     case MISUSE_MCS_WRAPPER_NESTED:
         spin_lock_mcs(&mcs_lock_a);
         spin_lock_mcs(&mcs_lock_b);
-        break;
+        return;
     }
+
+    fprintf(stderr, "spinlock_check: unhandled misuse_kind %d\n", (int)kind);
+    _exit(EXIT_FAILURE);
 }
 
-static void check_debug_misuse_aborts(const char *const check_name, enum misuse_kind kind)
+static void check_debug_misuse_aborts(const char *check_name, enum misuse_kind kind)
 {
     fflush(stdout);
 
@@ -606,7 +621,7 @@ static void check_debug_misuse_detection(void)
 
 static void choose_iterations_per_thread(void)
 {
-    const char *const override_text = getenv("SPINLOCK_CHECK_ITERATIONS");
+    const char *override_text = getenv("SPINLOCK_CHECK_ITERATIONS");
 
     if (override_text == NULL || override_text[0] == '\0') {
         return;
@@ -641,6 +656,7 @@ int main(void)
     setvbuf(stdout, NULL, _IOLBF, 0);
     choose_thread_count();
     choose_iterations_per_thread();
+    spin_calibrate_backoff_clock();
 
     printf("spinlock_check: %zu worker threads, %zu iterations each, SPINLOCK_DEBUG %s\n",
            gs_check_thread_count, gs_check_iterations_per_thread, DEBUG_STATE_TEXT);
@@ -651,7 +667,7 @@ int main(void)
     check_mcs_uncontended_state_transitions();
     check_mcs_two_locks_two_nodes_same_thread();
     check_mcs_wrapper_node_is_per_thread();
-    check_backoff_cap_boundaries();
+    check_backoff_window_growth();
 
     run_contended_check("overlap detector proves itself on a no-op lock", acquire_broken_no_op,
                         release_broken_no_op, 1);

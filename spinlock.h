@@ -4,14 +4,16 @@
 #include <time.h>
 
 #if defined(__x86_64__)
-# include <immintrin.h>
-#elif !defined(__aarch64__)
-# error "spinlock.h supports x86-64 (__x86_64__) and aarch64 (__aarch64__) only"
+#include <immintrin.h>
+#elif defined(__aarch64__)
+/* aarch64 uses inline assembly primitives; no extra header needed */
+#else
+#error "spinlock.h supports x86-64 (__x86_64__) and aarch64 (__aarch64__) only"
 #endif
 
 #if defined(SPINLOCK_DEBUG)
-# include <stdio.h>
-# include <stdlib.h>
+#include <stdio.h>
+#include <stdlib.h>
 #endif
 
 /*
@@ -30,17 +32,18 @@
  * corruption it would otherwise cause later.
  */
 #if defined(SPINLOCK_DEBUG)
-# define SPINLOCK_DEBUG_ASSERT(condition, message)                                     \
-     do {                                                                              \
-         if (!(condition)) {                                                           \
-             fprintf(stderr, "spinlock: %s (%s:%d)\n", (message), __FILE__, __LINE__); \
-             abort();                                                                  \
-         }                                                                             \
-     } while (0)
+#define SPINLOCK_DEBUG_ASSERT(condition, message)                                     \
+    do {                                                                              \
+        if (!(condition)) {                                                           \
+            fprintf(stderr, "spinlock: %s (%s:%d)\n", (message), __FILE__, __LINE__); \
+            abort();                                                                  \
+        }                                                                             \
+    } while (0)
 #else
-# define SPINLOCK_DEBUG_ASSERT(condition, message) \
-     do {                                          \
-     } while (0)
+#define SPINLOCK_DEBUG_ASSERT(condition, message) \
+    do {                                          \
+        ;                                         \
+    } while (0)
 #endif
 
 /*
@@ -51,7 +54,6 @@
  */
 #define SPINLOCK_DEFAULT_BACKOFF_MIN_NS 32
 #define SPINLOCK_DEFAULT_BACKOFF_MAX_NS 1024
-#define SPINLOCK_TICK_CALIBRATION_NS 200000
 
 typedef int spinlock_word;
 
@@ -102,8 +104,6 @@ struct spinlock_mcs {
 
 extern int g_conf_backoff_min_ns;
 extern int g_conf_backoff_max_ns;
-extern unsigned long long g_spin_ticks_per_ns_q16;
-extern __thread unsigned int g_spin_backoff_jitter_state;
 
 /*
  * Per-thread node behind the single-argument spin_lock_mcs / spin_unlock_mcs
@@ -118,8 +118,17 @@ extern __thread unsigned int g_spin_backoff_jitter_state;
 extern __thread struct mcs_node g_spin_mcs_thread_local_node;
 extern __thread int g_is_spin_mcs_thread_local_node_in_use;
 
-unsigned long long spin_measure_ticks_per_ns_q16(void);
+/*
+ * Measure the tick rate of the timed backoff once, before the threads start.
+ * Without this call the first contended backoff measures it.
+ */
 void spin_calibrate_backoff_clock(void);
+
+/*
+ * Busy-wait a random time from the upper half of a backoff_ns window, timed
+ * with the CPU tick counter.
+ */
+void spin_wait_backoff(int backoff_ns);
 
 /*
  * Architecture spin-wait hint. Maps to the platform's pause primitive
@@ -131,76 +140,18 @@ static inline void cpu_relax(void)
 #if defined(__x86_64__)
     _mm_pause();
 #elif defined(__aarch64__)
-    __asm__ volatile("yield" ::: "memory");
+    asm volatile("yield" ::: "memory");
+#else
+#error "spinlock.h supports x86-64 (__x86_64__) and aarch64 (__aarch64__) only"
 #endif
 }
 
-static inline unsigned long long spin_read_ticks(void)
-{
-#if defined(__x86_64__)
-    unsigned int low_word;
-    unsigned int high_word;
-
-    __asm__ volatile("rdtsc" : "=a"(low_word), "=d"(high_word));
-    return ((unsigned long long)high_word << 32) | low_word;
-#elif defined(__aarch64__)
-    unsigned long long virtual_count;
-
-    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(virtual_count));
-    return virtual_count;
-#endif
-}
-
-static inline unsigned long long spin_get_ticks_per_ns_q16(void)
-{
-    unsigned long long ticks_per_ns_q16 = __atomic_load_n(&g_spin_ticks_per_ns_q16,
-                                                          __ATOMIC_RELAXED);
-
-    if (__builtin_expect(ticks_per_ns_q16 == 0, 0)) {
-        ticks_per_ns_q16 = spin_measure_ticks_per_ns_q16();
-        __atomic_store_n(&g_spin_ticks_per_ns_q16, ticks_per_ns_q16, __ATOMIC_RELAXED);
-    }
-    return ticks_per_ns_q16;
-}
-
-static inline unsigned int spin_draw_backoff_jitter(void)
-{
-    unsigned int jitter_state = g_spin_backoff_jitter_state;
-
-    if (jitter_state == 0) {
-        jitter_state = (unsigned int)spin_read_ticks() ^
-                       (unsigned int)((unsigned long)&g_spin_backoff_jitter_state) ^ 0x9E3779B9U;
-        if (jitter_state == 0) {
-            jitter_state = 0x9E3779B9U;
-        }
-    }
-    jitter_state ^= (jitter_state << 13);
-    jitter_state ^= (jitter_state >> 17);
-    jitter_state ^= (jitter_state << 5);
-    g_spin_backoff_jitter_state = jitter_state;
-    return jitter_state;
-}
-
-static inline void spin_wait_backoff(int backoff_ns)
-{
-    const unsigned long long ticks_per_ns_q16 = spin_get_ticks_per_ns_q16();
-    const unsigned long long window_ticks = ((unsigned long long)backoff_ns * ticks_per_ns_q16) >> 16;
-    const unsigned int jitter_fraction = spin_draw_backoff_jitter() & 0xFFFFU;
-    const unsigned long long jitter_ticks = ((window_ticks / 2) * jitter_fraction) >> 16;
-    const unsigned long long wait_ticks = window_ticks - (window_ticks / 2) + jitter_ticks;
-    const unsigned long long begin_ticks = spin_read_ticks();
-
-    while (spin_read_ticks() - begin_ticks < wait_ticks) {
-        cpu_relax();
-    }
-}
-
-static inline void spin_init_ttas(struct spinlock_ttas *const mut_lock)
+static inline void spin_init_ttas(struct spinlock_ttas *mut_lock)
 {
     mut_lock->is_locked = SPINLOCK_UNLOCKED;
 }
 
-static inline int ttas_try_acquire(struct spinlock_ttas *const mut_lock)
+static inline int ttas_try_acquire(struct spinlock_ttas *mut_lock)
 {
     int desired_word = SPINLOCK_LOCKED;
     /*
@@ -219,12 +170,12 @@ static inline int ttas_try_acquire(struct spinlock_ttas *const mut_lock)
      * - SUCCESS: memory == EAX(0). Memory becomes 1. EAX stays 0.
      * - FAILURE: memory != EAX(0). EAX becomes 1 (loads memory).
      */
-    __asm__ volatile("lock cmpxchgl %2, %1"
-                     : "+a"(expected_word), "+m"(mut_lock->is_locked)
-                     : "r"(desired_word)
-                     : "memory");
+    asm volatile("lock cmpxchgl %2, %1"
+                 : "+a"(expected_word), "+m"(mut_lock->is_locked)
+                 : "r"(desired_word)
+                 : "memory");
 #elif defined(__aarch64__)
-# if defined(__ARM_FEATURE_ATOMICS)
+#if defined(__ARM_FEATURE_ATOMICS)
     /*
      * Test-and-Set via the v8.1 LSE atomics extension.
      * 'casa' is a single-instruction load-ACQUIRE compare-and-swap:
@@ -241,11 +192,11 @@ static inline int ttas_try_acquire(struct spinlock_ttas *const mut_lock)
      * -march=armv8-a+lse); otherwise __ARM_FEATURE_ATOMICS is undefined and
      * the ldaxr/stlxr path below is emitted instead.
      */
-    __asm__ volatile("casa %w[expected], %w[desired], %[lock_word]"
-                     : [expected] "+r"(expected_word), [lock_word] "+Q"(mut_lock->is_locked)
-                     : [desired] "r"(desired_word)
-                     : "memory");
-# else
+    asm volatile("casa %w[expected], %w[desired], %[lock_word]"
+                 : [expected] "+r"(expected_word), [lock_word] "+Q"(mut_lock->is_locked)
+                 : [desired] "r"(desired_word)
+                 : "memory");
+#else
     /*
      * Test-and-Set (Atomic CAS) on weakly-ordered aarch64 without LSE.
      * 'ldaxr' is a load-ACQUIRE exclusive, so a successful acquire also
@@ -256,19 +207,21 @@ static inline int ttas_try_acquire(struct spinlock_ttas *const mut_lock)
      */
     int has_store_failed;
 
-    __asm__ volatile("1: ldaxr   %w[observed], %[lock_word]\n\t"
-                     "   cmp     %w[observed], %w[expected]\n\t"
-                     "   b.ne    2f\n\t"
-                     "   stlxr   %w[store_failed], %w[desired], %[lock_word]\n\t"
-                     "   cbnz    %w[store_failed], 1b\n\t"
-                     "   b       3f\n\t"
-                     "2: clrex\n\t"
-                     "3:"
-                     : [observed] "=&r"(expected_word), [store_failed] "=&r"(has_store_failed),
-                       [lock_word] "+Q"(mut_lock->is_locked)
-                     : [expected] "r"(SPINLOCK_UNLOCKED), [desired] "r"(desired_word)
-                     : "memory", "cc");
-# endif /* defined(__ARM_FEATURE_ATOMICS) */
+    asm volatile("1: ldaxr   %w[observed], %[lock_word]\n\t"
+                 "   cmp     %w[observed], %w[expected]\n\t"
+                 "   b.ne    2f\n\t"
+                 "   stlxr   %w[store_failed], %w[desired], %[lock_word]\n\t"
+                 "   cbnz    %w[store_failed], 1b\n\t"
+                 "   b       3f\n\t"
+                 "2: clrex\n\t"
+                 "3:"
+                 : [observed] "=&r"(expected_word), [store_failed] "=&r"(has_store_failed),
+                   [lock_word] "+Q"(mut_lock->is_locked)
+                 : [expected] "r"(SPINLOCK_UNLOCKED), [desired] "r"(desired_word)
+                 : "memory", "cc");
+#endif /* defined(__ARM_FEATURE_ATOMICS) */
+#else
+#error "spinlock.h supports x86-64 (__x86_64__) and aarch64 (__aarch64__) only"
 #endif /* defined(__x86_64__) */
 
     /*
@@ -278,7 +231,20 @@ static inline int ttas_try_acquire(struct spinlock_ttas *const mut_lock)
     return (expected_word == SPINLOCK_UNLOCKED) ? 0 : -1;
 }
 
-static inline void ttas_acquire(struct spinlock_ttas *const mut_lock, int should_park_when_capped)
+/*
+ * The backoff window after the next failed CAS: double it until doubling would
+ * pass the cap, then hold it at the cap. Comparing against half the cap keeps
+ * the arithmetic inside int for every cap a caller can set.
+ */
+static inline int ttas_compute_next_backoff_ns(int backoff_ns, int backoff_max_ns)
+{
+    if (backoff_ns <= backoff_max_ns / 2) {
+        return backoff_ns * 2;
+    }
+    return backoff_max_ns;
+}
+
+static inline void ttas_acquire(struct spinlock_ttas *mut_lock, int should_park_when_capped)
 {
     static const struct timespec s_park_duration = {
         .tv_sec = 0,
@@ -303,57 +269,48 @@ static inline void ttas_acquire(struct spinlock_ttas *const mut_lock, int should
         }
 
         spin_wait_backoff(backoff_ns);
-
-        /*
-         * Double the backoff until it would pass the cap, then hold it at the
-         * cap. Comparing against half the cap instead of doubling first keeps
-         * the arithmetic inside int for every cap value a caller can set.
-         */
-        if (backoff_ns <= backoff_max_ns / 2) {
-            backoff_ns *= 2;
-        } else {
-            backoff_ns = backoff_max_ns;
-            if (should_park_when_capped != 0) {
-                nanosleep(&s_park_duration, NULL);
-            }
+        if (should_park_when_capped != 0 && backoff_ns > backoff_max_ns / 2) {
+            nanosleep(&s_park_duration, NULL);
         }
+        backoff_ns = ttas_compute_next_backoff_ns(backoff_ns, backoff_max_ns);
     }
 }
 
-static inline void spin_lock_ttas(struct spinlock_ttas *const mut_lock)
+static inline void spin_lock_ttas(struct spinlock_ttas *mut_lock)
 {
     ttas_acquire(mut_lock, 0);
 }
 
-static inline void spin_lock_ttas_park(struct spinlock_ttas *const mut_lock)
+static inline void spin_lock_ttas_park(struct spinlock_ttas *mut_lock)
 {
     ttas_acquire(mut_lock, 1);
 }
 
-static inline void spin_unlock_ttas(struct spinlock_ttas *const mut_lock)
+static inline void spin_unlock_ttas(struct spinlock_ttas *mut_lock)
 {
     SPINLOCK_DEBUG_ASSERT(mut_lock->is_locked == SPINLOCK_LOCKED,
                           "spin_unlock_ttas on a lock that is not held");
 #if defined(__x86_64__)
     /*
-     * It prevents the compiler from moving any memory operations from
-     * the critical section below this point. On x86, Store-Store
-     * reordering is prohibited by hardware, so this barrier is
-     * sufficient to ensure data visibility before the lock is set to 0.
+     * The barrier keeps the compiler from moving critical-section accesses
+     * below the store. x86 never reorders a store with earlier loads or
+     * stores, so the plain store is a release.
      */
-    __asm__ volatile("" ::: "memory");
+    asm volatile("" ::: "memory");
     mut_lock->is_locked = SPINLOCK_UNLOCKED;
 #elif defined(__aarch64__)
     /*
      * aarch64 is weakly ordered: a plain store is NOT a release. A store-release
-     * (STLR) guarantees every critical-section write is globally observable
-     * before the lock flag is seen as free, providing the release that pairs
-     * with the 'ldaxr' acquire in spin_lock_ttas.
+     * (STLR) orders every critical-section access before the lock flag is seen
+     * as free, the release that pairs with the 'casa' or 'ldaxr' acquire in
+     * ttas_try_acquire.
      */
-    __asm__ volatile("stlr %w[unlocked], %[lock_word]"
-                     : [lock_word] "=Q"(mut_lock->is_locked)
-                     : [unlocked] "r"(SPINLOCK_UNLOCKED)
-                     : "memory");
+    asm volatile("stlr %w[unlocked], %[lock_word]"
+                 : [lock_word] "=Q"(mut_lock->is_locked)
+                 : [unlocked] "r"(SPINLOCK_UNLOCKED)
+                 : "memory");
+#else
+#error "spinlock.h supports x86-64 (__x86_64__) and aarch64 (__aarch64__) only"
 #endif
 }
 
@@ -376,146 +333,158 @@ static inline void spin_unlock_ttas(struct spinlock_ttas *const mut_lock)
  *   - mcs_store_release_*       RELEASE-store a node pointer or waiter flag
  *                               (plain / stlr).
  */
-static inline struct mcs_node *mcs_swap_queue_tail(struct mcs_node *volatile *const mut_queue_tail,
-                                                   struct mcs_node *const mut_new_tail)
+static inline struct mcs_node *mcs_swap_queue_tail(struct mcs_node *volatile *mut_queue_tail,
+                                                   struct mcs_node *mut_new_tail)
 {
     struct mcs_node *previous_tail = mut_new_tail;
 #if defined(__x86_64__)
     /* xchg with a memory operand is implicitly LOCKed and is a full barrier. */
-    __asm__ volatile("xchg %[value], %[tail_slot]"
-                     : [value] "+r"(previous_tail), [tail_slot] "+m"(*mut_queue_tail)
-                     :
-                     : "memory");
+    asm volatile("xchg %[value], %[tail_slot]"
+                 : [value] "+r"(previous_tail), [tail_slot] "+m"(*mut_queue_tail)
+                 :
+                 : "memory");
 #elif defined(__aarch64__)
-# if defined(__ARM_FEATURE_ATOMICS)
-    __asm__ volatile("swpal %[value], %[previous], %[tail_slot]"
-                     : [previous] "=&r"(previous_tail), [tail_slot] "+Q"(*mut_queue_tail)
-                     : [value] "r"(mut_new_tail)
-                     : "memory");
-# else
+#if defined(__ARM_FEATURE_ATOMICS)
+    asm volatile("swpal %[value], %[previous], %[tail_slot]"
+                 : [previous] "=&r"(previous_tail), [tail_slot] "+Q"(*mut_queue_tail)
+                 : [value] "r"(mut_new_tail)
+                 : "memory");
+#else
     int has_store_failed;
 
-    __asm__ volatile("1: ldaxr   %[previous], %[tail_slot]\n\t"
-                     "   stlxr   %w[store_failed], %[value], %[tail_slot]\n\t"
-                     "   cbnz    %w[store_failed], 1b"
-                     : [previous] "=&r"(previous_tail), [store_failed] "=&r"(has_store_failed),
-                       [tail_slot] "+Q"(*mut_queue_tail)
-                     : [value] "r"(mut_new_tail)
-                     : "memory");
-# endif
+    asm volatile("1: ldaxr   %[previous], %[tail_slot]\n\t"
+                 "   stlxr   %w[store_failed], %[value], %[tail_slot]\n\t"
+                 "   cbnz    %w[store_failed], 1b"
+                 : [previous] "=&r"(previous_tail), [store_failed] "=&r"(has_store_failed),
+                   [tail_slot] "+Q"(*mut_queue_tail)
+                 : [value] "r"(mut_new_tail)
+                 : "memory");
+#endif
+#else
+#error "spinlock.h supports x86-64 (__x86_64__) and aarch64 (__aarch64__) only"
 #endif /* defined(__x86_64__) */
     return previous_tail;
 }
 
-static inline int mcs_try_reset_queue_tail(struct mcs_node *volatile *const mut_queue_tail,
-                                           const struct mcs_node *const expected_tail)
+static inline int mcs_try_reset_queue_tail(struct mcs_node *volatile *mut_queue_tail,
+                                           const struct mcs_node *expected_tail)
 {
 #if defined(__x86_64__)
     const struct mcs_node *compare_value = expected_tail;
     char has_swapped;
 
-    __asm__ volatile("lock cmpxchg %[desired], %[tail_slot]\n\t"
-                     "sete %[succeeded]"
-                     : [succeeded] "=q"(has_swapped), "+a"(compare_value),
-                       [tail_slot] "+m"(*mut_queue_tail)
-                     : [desired] "r"(NULL)
-                     : "memory");
+    asm volatile("lock cmpxchg %[desired], %[tail_slot]\n\t"
+                 "sete %[succeeded]"
+                 : [succeeded] "=q"(has_swapped), "+a"(compare_value),
+                   [tail_slot] "+m"(*mut_queue_tail)
+                 : [desired] "r"(NULL)
+                 : "memory");
     return (has_swapped != 0) ? 0 : -1;
 #elif defined(__aarch64__)
-# if defined(__ARM_FEATURE_ATOMICS)
+#if defined(__ARM_FEATURE_ATOMICS)
     const struct mcs_node *compare_value = expected_tail;
 
-    __asm__ volatile("casl %[compare], %[desired], %[tail_slot]"
-                     : [compare] "+r"(compare_value), [tail_slot] "+Q"(*mut_queue_tail)
-                     : [desired] "r"(NULL)
-                     : "memory");
+    asm volatile("casl %[compare], %[desired], %[tail_slot]"
+                 : [compare] "+r"(compare_value), [tail_slot] "+Q"(*mut_queue_tail)
+                 : [desired] "r"(NULL)
+                 : "memory");
     return (compare_value == expected_tail) ? 0 : -1;
-# else
+#else
     const struct mcs_node *observed_tail;
     int has_store_failed;
 
-    __asm__ volatile("1: ldxr    %[observed], %[tail_slot]\n\t"
-                     "   cmp     %[observed], %[expected]\n\t"
-                     "   b.ne    2f\n\t"
-                     "   stlxr   %w[store_failed], %[desired], %[tail_slot]\n\t"
-                     "   cbnz    %w[store_failed], 1b\n\t"
-                     "   b       3f\n\t"
-                     "2: clrex\n\t"
-                     "3:"
-                     : [observed] "=&r"(observed_tail), [store_failed] "=&r"(has_store_failed),
-                       [tail_slot] "+Q"(*mut_queue_tail)
-                     : [expected] "r"(expected_tail), [desired] "r"(NULL)
-                     : "memory", "cc");
+    asm volatile("1: ldxr    %[observed], %[tail_slot]\n\t"
+                 "   cmp     %[observed], %[expected]\n\t"
+                 "   b.ne    2f\n\t"
+                 "   stlxr   %w[store_failed], %[desired], %[tail_slot]\n\t"
+                 "   cbnz    %w[store_failed], 1b\n\t"
+                 "   b       3f\n\t"
+                 "2: clrex\n\t"
+                 "3:"
+                 : [observed] "=&r"(observed_tail), [store_failed] "=&r"(has_store_failed),
+                   [tail_slot] "+Q"(*mut_queue_tail)
+                 : [expected] "r"(expected_tail), [desired] "r"(NULL)
+                 : "memory", "cc");
     return (observed_tail == expected_tail) ? 0 : -1;
-# endif /* defined(__ARM_FEATURE_ATOMICS) */
+#endif /* defined(__ARM_FEATURE_ATOMICS) */
+#else
+#error "spinlock.h supports x86-64 (__x86_64__) and aarch64 (__aarch64__) only"
 #endif /* defined(__x86_64__) */
 }
 
-static inline struct mcs_node *mcs_load_acquire_node(struct mcs_node *const volatile *const node_slot)
+static inline struct mcs_node *mcs_load_acquire_node(struct mcs_node *const volatile *node_slot)
 {
     struct mcs_node *loaded_node;
 #if defined(__x86_64__)
     loaded_node = *node_slot;
-    __asm__ volatile("" ::: "memory");
+    asm volatile("" ::: "memory");
 #elif defined(__aarch64__)
-    __asm__ volatile("ldar %[loaded], %[slot]"
-                     : [loaded] "=r"(loaded_node)
-                     : [slot] "Q"(*node_slot)
-                     : "memory");
+    asm volatile("ldar %[loaded], %[slot]"
+                 : [loaded] "=r"(loaded_node)
+                 : [slot] "Q"(*node_slot)
+                 : "memory");
+#else
+#error "spinlock.h supports x86-64 (__x86_64__) and aarch64 (__aarch64__) only"
 #endif
     return loaded_node;
 }
 
-static inline void mcs_store_release_node(struct mcs_node *volatile *const mut_node_slot,
-                                          struct mcs_node *const mut_node)
+static inline void mcs_store_release_node(struct mcs_node *volatile *mut_node_slot,
+                                          struct mcs_node *mut_node)
 {
 #if defined(__x86_64__)
-    __asm__ volatile("" ::: "memory");
+    asm volatile("" ::: "memory");
     *mut_node_slot = mut_node;
 #elif defined(__aarch64__)
-    __asm__ volatile("stlr %[value], %[slot]"
-                     : [slot] "=Q"(*mut_node_slot)
-                     : [value] "r"(mut_node)
-                     : "memory");
+    asm volatile("stlr %[value], %[slot]"
+                 : [slot] "=Q"(*mut_node_slot)
+                 : [value] "r"(mut_node)
+                 : "memory");
+#else
+#error "spinlock.h supports x86-64 (__x86_64__) and aarch64 (__aarch64__) only"
 #endif
 }
 
-static inline spinlock_word mcs_load_acquire_flag(const volatile spinlock_word *const flag_slot)
+static inline spinlock_word mcs_load_acquire_flag(const volatile spinlock_word *flag_slot)
 {
     spinlock_word loaded_flag;
 #if defined(__x86_64__)
     loaded_flag = *flag_slot;
-    __asm__ volatile("" ::: "memory");
+    asm volatile("" ::: "memory");
 #elif defined(__aarch64__)
-    __asm__ volatile("ldar %w[loaded], %[slot]"
-                     : [loaded] "=r"(loaded_flag)
-                     : [slot] "Q"(*flag_slot)
-                     : "memory");
+    asm volatile("ldar %w[loaded], %[slot]"
+                 : [loaded] "=r"(loaded_flag)
+                 : [slot] "Q"(*flag_slot)
+                 : "memory");
+#else
+#error "spinlock.h supports x86-64 (__x86_64__) and aarch64 (__aarch64__) only"
 #endif
     return loaded_flag;
 }
 
-static inline void mcs_store_release_flag(volatile spinlock_word *const mut_flag_slot,
+static inline void mcs_store_release_flag(volatile spinlock_word *mut_flag_slot,
                                           spinlock_word flag_value)
 {
 #if defined(__x86_64__)
-    __asm__ volatile("" ::: "memory");
+    asm volatile("" ::: "memory");
     *mut_flag_slot = flag_value;
 #elif defined(__aarch64__)
-    __asm__ volatile("stlr %w[value], %[slot]"
-                     : [slot] "=Q"(*mut_flag_slot)
-                     : [value] "r"(flag_value)
-                     : "memory");
+    asm volatile("stlr %w[value], %[slot]"
+                 : [slot] "=Q"(*mut_flag_slot)
+                 : [value] "r"(flag_value)
+                 : "memory");
+#else
+#error "spinlock.h supports x86-64 (__x86_64__) and aarch64 (__aarch64__) only"
 #endif
 }
 
-static inline void spin_init_mcs(struct spinlock_mcs *const mut_lock)
+static inline void spin_init_mcs(struct spinlock_mcs *mut_lock)
 {
     mut_lock->queue_tail = NULL;
 }
 
-static inline void spin_lock_mcs_node(struct spinlock_mcs *const mut_lock,
-                                      struct mcs_node *const mut_self_node)
+static inline void spin_lock_mcs_node(struct spinlock_mcs *mut_lock,
+                                      struct mcs_node *mut_self_node)
 {
     mut_self_node->next_waiter = NULL;
 
@@ -525,7 +494,7 @@ static inline void spin_lock_mcs_node(struct spinlock_mcs *const mut_lock,
      * with no hand-off. The swap's ACQUIRE pairs with the predecessor's release
      * below.
      */
-    struct mcs_node *const predecessor_node = mcs_swap_queue_tail(&mut_lock->queue_tail, mut_self_node);
+    struct mcs_node *predecessor_node = mcs_swap_queue_tail(&mut_lock->queue_tail, mut_self_node);
     if (predecessor_node != NULL) {
         /*
          * Set our private flag, link ourselves behind the predecessor, then
@@ -542,8 +511,8 @@ static inline void spin_lock_mcs_node(struct spinlock_mcs *const mut_lock,
     }
 }
 
-static inline void spin_unlock_mcs_node(struct spinlock_mcs *const mut_lock,
-                                        const struct mcs_node *const self_node)
+static inline void spin_unlock_mcs_node(struct spinlock_mcs *mut_lock,
+                                        const struct mcs_node *self_node)
 {
     SPINLOCK_DEBUG_ASSERT(mut_lock->queue_tail != NULL,
                           "spin_unlock_mcs_node on a lock with an empty queue");
@@ -574,7 +543,7 @@ static inline void spin_unlock_mcs_node(struct spinlock_mcs *const mut_lock,
     mcs_store_release_flag(&successor_node->is_waiting_for_handoff, 0);
 }
 
-static inline void spin_lock_mcs(struct spinlock_mcs *const mut_lock)
+static inline void spin_lock_mcs(struct spinlock_mcs *mut_lock)
 {
     SPINLOCK_DEBUG_ASSERT(g_is_spin_mcs_thread_local_node_in_use == 0,
                           "spin_lock_mcs nested: the thread-local node is already queued, use spin_lock_mcs_node with a second node");
@@ -584,7 +553,7 @@ static inline void spin_lock_mcs(struct spinlock_mcs *const mut_lock)
     spin_lock_mcs_node(mut_lock, &g_spin_mcs_thread_local_node);
 }
 
-static inline void spin_unlock_mcs(struct spinlock_mcs *const mut_lock)
+static inline void spin_unlock_mcs(struct spinlock_mcs *mut_lock)
 {
     SPINLOCK_DEBUG_ASSERT(g_is_spin_mcs_thread_local_node_in_use != 0,
                           "spin_unlock_mcs without a matching spin_lock_mcs on this thread");

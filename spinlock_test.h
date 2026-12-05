@@ -50,7 +50,7 @@ struct bench_results {
 
 void bench_detect_topology(void);
 
-void bench_parse_args(int argc, char *const *const argv);
+void bench_parse_args(int argc, char *const *argv);
 
 void bench_lock_memory(void);
 
@@ -60,9 +60,9 @@ void bench_print_config(void);
 
 void bench_warm_up_all(void);
 
-void bench_run_all(struct bench_results *const mut_results_nullable);
+void bench_run_all(struct bench_results *mut_results_nullable);
 
-void bench_print_summary(const struct bench_results *const results_nullable);
+void bench_print_summary(const struct bench_results *results_nullable);
 
 void bench_clean_up(void);
 

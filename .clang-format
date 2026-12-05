@@ -1,6 +1,9 @@
 BasedOnStyle: LLVM
 IndentWidth: 4
 ColumnLimit: 0
+BreakBeforeTernaryOperators: false
+ContinuationIndentWidth: 0
+BracedInitializerIndentWidth: 4
 BreakBeforeBraces: Custom
 BraceWrapping:
     AfterFunction: true
@@ -14,8 +17,7 @@ Cpp11BracedListStyle: Block
 AlignTrailingComments:
     Kind: Never
 AlignEscapedNewlines: Left
-IndentPPDirectives: AfterHash
-PPIndentWidth: 1
+IndentPPDirectives: None
 IncludeBlocks: Regroup
 IncludeCategories:
     - Regex: '^<readline/'

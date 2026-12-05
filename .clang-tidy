@@ -1,12 +1,13 @@
-# clangd reads this file too, so './build.sh tidy' and the editor run the same checks.
+# clangd reads this file too, so 'make tidy' and the editor run the same checks.
 # Removed checks are noise on this code base, not bugs: printf return values
 # (cert-err33-c), getopt/strtol/exit flagged as not thread-safe from a
 # single-threaded main (concurrency-mt-unsafe), the '#if defined(...)' chains
 # that keep '#elif' legible (use-concise-preprocessor-directives), and clangd
 # already runs its own include cleaner, and inline assembly is what this code
-# studies (no-assembler). Two checks contradict the coding style:
-# a const parameter keeps its const in the declaration (avoid-const-params-in-decls),
-# and only tables that grow end with a comma (trailing-comma).
+# studies (no-assembler). A shift by a positive literal is not a signed-bitwise
+# bug. One check contradicts the coding style: only tables that grow end with a
+# comma (trailing-comma). readability-identifier-naming checks the naming rules;
+# it sees a file-scope static as a global, so gs_ names are exempt from g_.
 Checks: >
   -*,
   bugprone-*,
@@ -26,7 +27,6 @@ Checks: >
   -readability-braces-around-statements,
   -readability-function-cognitive-complexity,
   -readability-identifier-length,
-  -readability-avoid-const-params-in-decls,
   -readability-magic-numbers,
   -readability-trailing-comma,
   -readability-use-concise-preprocessor-directives
@@ -34,4 +34,21 @@ WarningsAsErrors: ''
 HeaderFilterRegex: '.*'
 CheckOptions:
   bugprone-reserved-identifier.AllowedIdentifiers: '_GNU_SOURCE;_POSIX_C_SOURCE;_DEFAULT_SOURCE'
+  bugprone-signed-bitwise.IgnorePositiveIntegerLiterals: true
+  readability-identifier-naming.FunctionCase: lower_case
+  readability-identifier-naming.VariableCase: lower_case
+  readability-identifier-naming.ParameterCase: lower_case
+  readability-identifier-naming.GlobalVariableCase: lower_case
+  readability-identifier-naming.GlobalVariablePrefix: g_
+  readability-identifier-naming.GlobalVariableIgnoredRegexp: '^gs_[a-z0-9_]+$'
+  readability-identifier-naming.StaticVariableCase: lower_case
+  readability-identifier-naming.StaticVariablePrefix: s_
+  readability-identifier-naming.MemberCase: lower_case
+  readability-identifier-naming.StructCase: lower_case
+  readability-identifier-naming.UnionCase: lower_case
+  readability-identifier-naming.EnumCase: lower_case
+  readability-identifier-naming.EnumConstantCase: UPPER_CASE
+  readability-identifier-naming.TypedefCase: lower_case
+  readability-identifier-naming.MacroDefinitionCase: UPPER_CASE
+  readability-identifier-naming.MacroDefinitionIgnoredRegexp: '^_[A-Z0-9_]+_SOURCE$'
 FormatStyle: file

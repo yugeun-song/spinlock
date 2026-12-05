@@ -16,8 +16,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
-
 /*
  * Contenders accepted by -K, which also sets the run order. The default is this
  * table order with MCS last: a strict FIFO queue lock convoys when threads
@@ -51,8 +49,8 @@ struct isolated_posix_mutex {
 } __attribute__((aligned(CACHE_LINE_SIZE)));
 
 struct isolated_shared_counter {
-    long long value;
-    char cache_line_padding[CACHE_LINE_SIZE - sizeof(long long)];
+    size_t value;
+    char cache_line_padding[CACHE_LINE_SIZE - sizeof(size_t)];
 } __attribute__((aligned(CACHE_LINE_SIZE)));
 
 struct contended_objects {
@@ -64,7 +62,7 @@ struct contended_objects {
 } __attribute__((aligned(CACHE_LINE_PAIR_SIZE)));
 
 struct worker_context {
-    long long *shared_counter;
+    size_t *shared_counter;
     struct spinlock_ttas *ttas_lock;
     struct spinlock_mcs *mcs_lock;
     pthread_spinlock_t *posix_spinlock;
@@ -80,7 +78,7 @@ struct contender {
     const char *cli_key;
     const char *display_name;
     const char *summary_label;
-    void *(*worker_routine)(void *const mut_arg);
+    void *(*worker_routine)(void *mut_arg);
     int is_selected;
 };
 
@@ -92,8 +90,8 @@ struct nop_calibration {
 struct contender_measurement {
     double elapsed_ms;
     double earliest_done_ms;
-    long long shared_count;
-    long long expected_count;
+    size_t shared_count;
+    size_t expected_count;
     long voluntary_switches;
     long involuntary_switches;
 };
@@ -107,12 +105,10 @@ static size_t gs_conf_iterations = DEFAULT_ITERATIONS;
 static size_t gs_conf_workload_nop_loops = NOP_LOOPS_UNSET;
 static size_t gs_conf_outside_nop_loops = NOP_LOOPS_UNSET;
 static size_t gs_conf_thread_count = DEFAULT_THREAD_COUNT;
-static int gs_conf_timerslack_ns = -1;
 
 static long gs_detected_cache_line_size = 0;
 static double gs_measured_nop_ns = 0.0;
 static const char *gs_memory_lock_status = "unavailable";
-static int gs_has_printed_affinity_warning = 0;
 static enum output_format gs_conf_output_format = OUTPUT_FORMAT_TEXT;
 static enum bench_lock gs_contender_run_order[BENCH_LOCK_COUNT] = {
     BENCH_LOCK_TTAS,
@@ -124,16 +120,15 @@ static enum bench_lock gs_contender_run_order[BENCH_LOCK_COUNT] = {
 static size_t gs_contender_run_count = BENCH_LOCK_COUNT;
 
 /*
- * Optional CPU pin set parsed from -C (e.g. "0-3" or "0,2,4"). When set, worker
- * i is bound to gs_conf_pinned_cpu_ids[i % gs_conf_pinned_cpu_count], giving
- * deterministic one-thread-per-core placement. On heterogeneous machines (P/E
- * cores) this is the single largest lever on measurement variance: without it
- * the scheduler scatters workers across fast and slow cores run to run, and the
- * numbers swing.
+ * CPU pin set from -C (e.g. "0-3" or "0,2,4"), or the fastest core class when -C
+ * is absent. When set, worker i is bound to
+ * gs_conf_pinned_cpu_ids[i % gs_conf_pinned_cpu_count], giving deterministic
+ * one-thread-per-core placement. On heterogeneous machines (P/E cores) this is
+ * the single largest lever on measurement variance: without it the scheduler
+ * scatters workers across fast and slow cores run to run, and the numbers swing.
  */
 static size_t *gs_conf_pinned_cpu_ids = NULL;
 static size_t gs_conf_pinned_cpu_count = 0;
-static int gs_is_pinning_requested = 0;
 static const char *gs_pinning_note = "";
 
 static size_t *gs_conf_placement_pages = NULL;
@@ -142,11 +137,11 @@ static unsigned char *gs_placement_pool = NULL;
 static size_t gs_placement_page_stride = 0;
 static size_t gs_placement_pool_size = 0;
 
-static void *run_ttas_worker(void *const mut_arg_nullable);
-static void *run_ttas_park_worker(void *const mut_arg_nullable);
-static void *run_mcs_worker(void *const mut_arg_nullable);
-static void *run_posix_spinlock_worker(void *const mut_arg_nullable);
-static void *run_posix_mutex_worker(void *const mut_arg_nullable);
+static void *run_ttas_worker(void *mut_arg_nullable);
+static void *run_ttas_park_worker(void *mut_arg_nullable);
+static void *run_mcs_worker(void *mut_arg_nullable);
+static void *run_posix_spinlock_worker(void *mut_arg_nullable);
+static void *run_posix_mutex_worker(void *mut_arg_nullable);
 
 static struct contender gs_contenders[BENCH_LOCK_COUNT] = {
     [BENCH_LOCK_TTAS] = {
@@ -186,8 +181,8 @@ static struct contender gs_contenders[BENCH_LOCK_COUNT] = {
     },
 };
 
-static double compute_elapsed_ms(const struct timespec *const begin_nullable,
-                                 const struct timespec *const end_nullable)
+static double compute_elapsed_ms(const struct timespec *begin_nullable,
+                                 const struct timespec *end_nullable)
 {
     if (begin_nullable == NULL || end_nullable == NULL) {
         return 0.0;
@@ -204,11 +199,11 @@ static double compute_elapsed_ms(const struct timespec *const begin_nullable,
 static inline void run_dummy_workload(size_t nop_loop_count)
 {
     for (size_t nop_index = 0; nop_index < nop_loop_count; ++nop_index) {
-        __asm__ volatile("nop" : : : "memory");
+        asm volatile("nop" : : : "memory");
     }
 }
 
-static void record_loop_end(struct worker_context *const mut_context)
+static void record_loop_end(struct worker_context *mut_context)
 {
     struct rusage thread_usage;
 
@@ -219,9 +214,9 @@ static void record_loop_end(struct worker_context *const mut_context)
     }
 }
 
-static void *run_ttas_worker(void *const mut_arg_nullable)
+static void *run_ttas_worker(void *mut_arg_nullable)
 {
-    struct worker_context *const context = mut_arg_nullable;
+    struct worker_context *context = mut_arg_nullable;
 
     if (context == NULL) {
         return NULL;
@@ -230,8 +225,8 @@ static void *run_ttas_worker(void *const mut_arg_nullable)
     const size_t iterations = gs_conf_iterations;
     const size_t nop_loops = gs_conf_workload_nop_loops;
     const size_t outside_loops = gs_conf_outside_nop_loops;
-    long long *const shared_counter = context->shared_counter;
-    struct spinlock_ttas *const lock = context->ttas_lock;
+    size_t *shared_counter = context->shared_counter;
+    struct spinlock_ttas *lock = context->ttas_lock;
 
     pthread_barrier_wait(context->start_barrier);
     clock_gettime(CLOCK_MONOTONIC, &context->loop_begin_time);
@@ -257,9 +252,9 @@ static void *run_ttas_worker(void *const mut_arg_nullable)
     return NULL;
 }
 
-static void *run_ttas_park_worker(void *const mut_arg_nullable)
+static void *run_ttas_park_worker(void *mut_arg_nullable)
 {
-    struct worker_context *const context = mut_arg_nullable;
+    struct worker_context *context = mut_arg_nullable;
 
     if (context == NULL) {
         return NULL;
@@ -268,8 +263,8 @@ static void *run_ttas_park_worker(void *const mut_arg_nullable)
     const size_t iterations = gs_conf_iterations;
     const size_t nop_loops = gs_conf_workload_nop_loops;
     const size_t outside_loops = gs_conf_outside_nop_loops;
-    long long *const shared_counter = context->shared_counter;
-    struct spinlock_ttas *const lock = context->ttas_lock;
+    size_t *shared_counter = context->shared_counter;
+    struct spinlock_ttas *lock = context->ttas_lock;
 
     pthread_barrier_wait(context->start_barrier);
     clock_gettime(CLOCK_MONOTONIC, &context->loop_begin_time);
@@ -295,9 +290,9 @@ static void *run_ttas_park_worker(void *const mut_arg_nullable)
     return NULL;
 }
 
-static void *run_mcs_worker(void *const mut_arg_nullable)
+static void *run_mcs_worker(void *mut_arg_nullable)
 {
-    struct worker_context *const context = mut_arg_nullable;
+    struct worker_context *context = mut_arg_nullable;
 
     if (context == NULL) {
         return NULL;
@@ -306,8 +301,8 @@ static void *run_mcs_worker(void *const mut_arg_nullable)
     const size_t iterations = gs_conf_iterations;
     const size_t nop_loops = gs_conf_workload_nop_loops;
     const size_t outside_loops = gs_conf_outside_nop_loops;
-    long long *const shared_counter = context->shared_counter;
-    struct spinlock_mcs *const lock = context->mcs_lock;
+    size_t *shared_counter = context->shared_counter;
+    struct spinlock_mcs *lock = context->mcs_lock;
 
     pthread_barrier_wait(context->start_barrier);
     clock_gettime(CLOCK_MONOTONIC, &context->loop_begin_time);
@@ -333,9 +328,9 @@ static void *run_mcs_worker(void *const mut_arg_nullable)
     return NULL;
 }
 
-static void *run_posix_spinlock_worker(void *const mut_arg_nullable)
+static void *run_posix_spinlock_worker(void *mut_arg_nullable)
 {
-    struct worker_context *const context = mut_arg_nullable;
+    struct worker_context *context = mut_arg_nullable;
 
     if (context == NULL) {
         return NULL;
@@ -344,8 +339,8 @@ static void *run_posix_spinlock_worker(void *const mut_arg_nullable)
     const size_t iterations = gs_conf_iterations;
     const size_t nop_loops = gs_conf_workload_nop_loops;
     const size_t outside_loops = gs_conf_outside_nop_loops;
-    long long *const shared_counter = context->shared_counter;
-    pthread_spinlock_t *const lock = context->posix_spinlock;
+    size_t *shared_counter = context->shared_counter;
+    pthread_spinlock_t *lock = context->posix_spinlock;
 
     pthread_barrier_wait(context->start_barrier);
     clock_gettime(CLOCK_MONOTONIC, &context->loop_begin_time);
@@ -371,9 +366,9 @@ static void *run_posix_spinlock_worker(void *const mut_arg_nullable)
     return NULL;
 }
 
-static void *run_posix_mutex_worker(void *const mut_arg_nullable)
+static void *run_posix_mutex_worker(void *mut_arg_nullable)
 {
-    struct worker_context *const context = mut_arg_nullable;
+    struct worker_context *context = mut_arg_nullable;
 
     if (context == NULL) {
         return NULL;
@@ -382,8 +377,8 @@ static void *run_posix_mutex_worker(void *const mut_arg_nullable)
     const size_t iterations = gs_conf_iterations;
     const size_t nop_loops = gs_conf_workload_nop_loops;
     const size_t outside_loops = gs_conf_outside_nop_loops;
-    long long *const shared_counter = context->shared_counter;
-    pthread_mutex_t *const lock = context->posix_mutex;
+    size_t *shared_counter = context->shared_counter;
+    pthread_mutex_t *lock = context->posix_mutex;
 
     pthread_barrier_wait(context->start_barrier);
     clock_gettime(CLOCK_MONOTONIC, &context->loop_begin_time);
@@ -409,9 +404,9 @@ static void *run_posix_mutex_worker(void *const mut_arg_nullable)
     return NULL;
 }
 
-static void *run_nop_calibration(void *const mut_arg)
+static void *run_nop_calibration(void *mut_arg)
 {
-    struct nop_calibration *const calibration = mut_arg;
+    struct nop_calibration *calibration = mut_arg;
     struct timespec warmup_begin_time;
     struct timespec pass_end_time;
 
@@ -435,11 +430,11 @@ static void *run_nop_calibration(void *const mut_arg)
         }
     }
 
-    calibration->nanoseconds_per_loop = best_pass_ms * 1.0e6 / (double)calibration->loop_count;
+    calibration->nanoseconds_per_loop = (best_pass_ms * 1.0e6) / (double)calibration->loop_count;
     return NULL;
 }
 
-static void parse_contender_list(const char *const argument_text)
+static void parse_contender_list(const char *argument_text)
 {
     for (size_t contender_index = 0; contender_index < BENCH_LOCK_COUNT; ++contender_index) {
         gs_contenders[contender_index].is_selected = 0;
@@ -453,7 +448,7 @@ static void parse_contender_list(const char *const argument_text)
         size_t contender_index;
 
         for (contender_index = 0; contender_index < BENCH_LOCK_COUNT; ++contender_index) {
-            const char *const cli_key = gs_contenders[contender_index].cli_key;
+            const char *cli_key = gs_contenders[contender_index].cli_key;
 
             if (token_length == strlen(cli_key) && strncmp(cursor, cli_key, token_length) == 0) {
                 break;
@@ -499,8 +494,8 @@ static long get_configured_cpu_id_limit(void)
  * array and return its length. Rejects malformed input the same way the numeric
  * options do, so a typo fails loudly. A repeated option replaces the earlier list.
  */
-static size_t parse_index_list(size_t **const mut_indexes, const char *const argument_text,
-                               long index_limit, const char *const list_name)
+static size_t parse_index_list(size_t **mut_indexes, const char *argument_text,
+                               long index_limit, const char *list_name)
 {
     size_t indexes_capacity = 8;
 
@@ -546,8 +541,8 @@ static size_t parse_index_list(size_t **const mut_indexes, const char *const arg
             if (index_count == indexes_capacity) {
                 indexes_capacity *= 2;
 
-                size_t *const grown_indexes = realloc(*mut_indexes,
-                                                      indexes_capacity * sizeof(**mut_indexes));
+                size_t *grown_indexes = realloc(*mut_indexes,
+                                                indexes_capacity * sizeof(**mut_indexes));
                 if (grown_indexes == NULL) {
                     perror("realloc");
                     exit(EXIT_FAILURE);
@@ -572,8 +567,8 @@ static size_t parse_index_list(size_t **const mut_indexes, const char *const arg
     return index_count;
 }
 
-static int read_cpu_attribute(long *const mut_value, size_t cpu_index,
-                              const char *const attribute_name)
+static int read_cpu_attribute(long *mut_value, size_t cpu_index,
+                              const char *attribute_name)
 {
     char attribute_path[128];
 
@@ -585,11 +580,25 @@ static int read_cpu_attribute(long *const mut_value, size_t cpu_index,
         return -1;
     }
 
-    const int parsed_count = fscanf(attribute_file, "%ld", mut_value);
+    char attribute_text[32];
+    const char *read_text = fgets(attribute_text, (int)sizeof(attribute_text), attribute_file);
 
     fclose(attribute_file);
     attribute_file = NULL;
-    return (parsed_count == 1) ? 0 : -1;
+    if (read_text == NULL) {
+        return -1;
+    }
+
+    char *parse_end = NULL;
+
+    errno = 0;
+    const long parsed_value = strtol(attribute_text, &parse_end, 10);
+    if (parse_end == attribute_text || errno != 0) {
+        return -1;
+    }
+
+    *mut_value = parsed_value;
+    return 0;
 }
 
 static int is_first_thread_of_core(size_t cpu_index)
@@ -608,8 +617,7 @@ static void select_fastest_core_class(void)
         "cpu_capacity",
         "cpufreq/cpuinfo_max_freq",
     };
-    const size_t attribute_count = ARRAY_SIZE(s_capacity_attributes);
-    long cpu_capacities[CPU_SETSIZE];
+    const size_t attribute_count = sizeof(s_capacity_attributes) / sizeof(s_capacity_attributes[0]);
     cpu_set_t allowed_cpus;
 
     if (sched_getaffinity(0, sizeof(allowed_cpus), &allowed_cpus) != 0) {
@@ -617,6 +625,7 @@ static void select_fastest_core_class(void)
         return;
     }
 
+    long cpu_capacities[CPU_SETSIZE];
     long highest_capacity = 0;
     size_t allowed_count = 0;
     size_t attribute_index;
@@ -701,8 +710,8 @@ static void map_placement_pool(void)
     gs_placement_page_stride = (page_size > 0) ? (size_t)page_size : 4096;
     gs_placement_pool_size = (highest_page + 1) * gs_placement_page_stride;
 
-    void *const pool_mapping = mmap(NULL, gs_placement_pool_size, PROT_READ | PROT_WRITE,
-                                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void *pool_mapping = mmap(NULL, gs_placement_pool_size, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (pool_mapping == MAP_FAILED) {
         perror("mmap");
         exit(EXIT_FAILURE);
@@ -718,12 +727,14 @@ static struct contended_objects *get_placement_page_objects(size_t placement_pag
 
 /*
  * Pin the worker about to be created (index worker_index) to a single core from
- * the parsed set via a thread attribute. A no-op when -C was not given. Failure
+ * the pin set via a thread attribute. A no-op when the pin set is empty. Failure
  * is non-fatal: the thread still runs, just unpinned, and one warning says so.
  */
-static void pin_worker_thread_attribute(pthread_attr_t *const mut_thread_attribute,
+static void pin_worker_thread_attribute(pthread_attr_t *mut_thread_attribute,
                                         size_t worker_index)
 {
+    static int s_has_printed_affinity_warning = 0;
+
     if (gs_conf_pinned_cpu_count == 0) {
         return;
     }
@@ -736,14 +747,14 @@ static void pin_worker_thread_attribute(pthread_attr_t *const mut_thread_attribu
 
     int affinity_result = pthread_attr_setaffinity_np(mut_thread_attribute, sizeof(cpu_set),
                                                       &cpu_set);
-    if (affinity_result != 0 && gs_has_printed_affinity_warning == 0) {
-        gs_has_printed_affinity_warning = 1;
+    if (affinity_result != 0 && s_has_printed_affinity_warning == 0) {
+        s_has_printed_affinity_warning = 1;
         fprintf(stderr, "[WARNING] pthread_attr_setaffinity_np failed: %s; workers run unpinned\n",
                 strerror(affinity_result));
     }
 }
 
-static void print_usage(const char *const program_name)
+static void print_usage(const char *program_name)
 {
     fprintf(stderr,
             "Usage: %s [options]\n"
@@ -773,8 +784,8 @@ static void print_usage(const char *const program_name)
             MIN_BACKOFF_NS, MAX_BACKOFF_NS, DEFAULT_BACKOFF_MAX_NS, MAX_PLACEMENT_PAGES - 1);
 }
 
-static int parse_bounded_int(const char *const argument_text, int minimum, int maximum,
-                             const char *const option_name)
+static int parse_bounded_int(const char *argument_text, int minimum, int maximum,
+                             const char *option_name)
 {
     char *parse_end = NULL;
 
@@ -803,7 +814,7 @@ static int parse_bounded_int(const char *const argument_text, int minimum, int m
     return (int)parsed_value;
 }
 
-static enum output_format parse_output_format(const char *const argument_text)
+static enum output_format parse_output_format(const char *argument_text)
 {
     if (strcmp(argument_text, "text") == 0) {
         return OUTPUT_FORMAT_TEXT;
@@ -825,16 +836,16 @@ static void sleep_settle_gap(void)
     nanosleep(&settle_duration, NULL);
 }
 
-static struct contender_measurement run_contender(struct contended_objects *const mut_objects,
-                                                  void *(*const worker_routine)(void *const mut_arg),
+static struct contender_measurement run_contender(struct contended_objects *mut_objects,
+                                                  void *(*worker_routine)(void *mut_arg),
                                                   int is_measured_pass)
 {
     if (is_measured_pass != 0) {
         sleep_settle_gap();
     }
 
-    pthread_spinlock_t *const posix_spinlock = &mut_objects->isolated_posix_spinlock.lock;
-    pthread_mutex_t *const posix_mutex = &mut_objects->isolated_posix_mutex.lock;
+    pthread_spinlock_t *posix_spinlock = &mut_objects->isolated_posix_spinlock.lock;
+    pthread_mutex_t *posix_mutex = &mut_objects->isolated_posix_mutex.lock;
 
     spin_init_ttas(&mut_objects->ttas_lock);
     spin_init_mcs(&mut_objects->mcs_lock);
@@ -847,7 +858,6 @@ static struct contender_measurement run_contender(struct contended_objects *cons
     const int mutex_init_result = pthread_mutex_init(posix_mutex, NULL);
     if (mutex_init_result != 0) {
         fprintf(stderr, "pthread_mutex_init: %s\n", strerror(mutex_init_result));
-        pthread_spin_destroy(posix_spinlock);
         exit(EXIT_FAILURE);
     }
 
@@ -857,8 +867,6 @@ static struct contender_measurement run_contender(struct contended_objects *cons
                                                          (unsigned int)gs_conf_thread_count + 1U);
     if (barrier_init_result != 0) {
         fprintf(stderr, "pthread_barrier_init: %s\n", strerror(barrier_init_result));
-        pthread_mutex_destroy(posix_mutex);
-        pthread_spin_destroy(posix_spinlock);
         exit(EXIT_FAILURE);
     }
 
@@ -876,9 +884,6 @@ static struct contender_measurement run_contender(struct contended_objects *cons
     struct worker_context *worker_contexts = calloc(gs_conf_thread_count, sizeof(*worker_contexts));
     if (worker_threads == NULL || worker_contexts == NULL) {
         perror("calloc");
-        pthread_barrier_destroy(&start_barrier);
-        pthread_mutex_destroy(posix_mutex);
-        pthread_spin_destroy(posix_spinlock);
         exit(EXIT_FAILURE);
     }
 
@@ -894,10 +899,6 @@ static struct contender_measurement run_contender(struct contended_objects *cons
         if (create_result != 0) {
             fprintf(stderr, "Error: pthread_create failed at index %zu: %s\n", worker_index,
                     strerror(create_result));
-            free(worker_threads);
-            worker_threads = NULL;
-            free(worker_contexts);
-            worker_contexts = NULL;
             exit(EXIT_FAILURE);
         }
     }
@@ -936,7 +937,7 @@ static struct contender_measurement run_contender(struct contended_objects *cons
         .elapsed_ms = latest_done_ms,
         .earliest_done_ms = earliest_done_ms,
         .shared_count = mut_objects->shared_counter.value,
-        .expected_count = (long long)gs_conf_iterations * (long long)gs_conf_thread_count,
+        .expected_count = gs_conf_iterations * gs_conf_thread_count,
         .voluntary_switches = voluntary_switches,
         .involuntary_switches = involuntary_switches
     };
@@ -954,12 +955,12 @@ static struct contender_measurement run_contender(struct contended_objects *cons
 
 static void print_contender_measurement(enum bench_lock lock_id, size_t run_position,
                                         size_t placement_page,
-                                        const struct contender_measurement *const measurement)
+                                        const struct contender_measurement *measurement)
 {
     const int is_count_matched = measurement->shared_count == measurement->expected_count;
 
     if (gs_conf_output_format == OUTPUT_FORMAT_CSV) {
-        printf("%s,%zu,%zu,%zu,%zu,%.4f,%d,%.6f,%lld,%lld,%d,%.6f,%ld,%ld,%zu,%zu,%d,%d\n",
+        printf("%s,%zu,%zu,%zu,%zu,%.4f,%d,%.6f,%zu,%zu,%d,%.6f,%ld,%ld,%zu,%zu,%d,%d\n",
                gs_contenders[lock_id].cli_key, run_position, gs_conf_thread_count,
                gs_conf_iterations, gs_conf_workload_nop_loops, gs_measured_nop_ns,
                prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0), measurement->elapsed_ms,
@@ -977,7 +978,7 @@ static void print_contender_measurement(enum bench_lock lock_id, size_t run_posi
     }
     printf("[ %-22s ]\n"
            "  - Elapsed Time : %10.3f ms\n"
-           "  - Atomic Count : %10lld / %lld (%s)\n"
+           "  - Atomic Count : %10zu / %zu (%s)\n"
            "  - Fairness     : min %10.3f ms, max %10.3f ms, min/max %.2f\n"
            "  - Switches     : %ld involuntary, %ld voluntary\n"
            "  - Placement    : page %zu\n",
@@ -993,7 +994,7 @@ static void print_contender_measurement(enum bench_lock lock_id, size_t run_posi
  * i-cache / branch predictors before it is measured. Every contender is warmed
  * with the same pinning as the real run so none is charged a cold first pass.
  */
-static void run_warmup_pass(void *(*const worker_routine)(void *const mut_arg))
+static void run_warmup_pass(void *(*worker_routine)(void *mut_arg))
 {
     const size_t configured_iterations = gs_conf_iterations;
     const size_t warmup_iterations = configured_iterations / 10;
@@ -1007,8 +1008,9 @@ static size_t convert_ns_to_nop_loops(int target_ns)
 {
     const double loop_count = (gs_measured_nop_ns > 0.0) ? target_ns / gs_measured_nop_ns : 0.0;
 
-    return (loop_count < (double)MAX_WORKLOAD_NOP_LOOPS) ? (size_t)(loop_count + 0.5)
-                                                         : MAX_WORKLOAD_NOP_LOOPS;
+    return (loop_count < (double)MAX_WORKLOAD_NOP_LOOPS) ?
+           (size_t)(loop_count + 0.5) :
+           MAX_WORKLOAD_NOP_LOOPS;
 }
 
 void bench_detect_topology(void)
@@ -1027,7 +1029,7 @@ void bench_detect_topology(void)
     }
 }
 
-void bench_parse_args(int argc, char *const *const argv)
+void bench_parse_args(int argc, char *const *argv)
 {
     opterr = 0;
 
@@ -1043,6 +1045,9 @@ void bench_parse_args(int argc, char *const *const argv)
         }
     }
 
+    int timer_slack_ns = -1;
+    int is_pinning_requested = 0;
+
     for (int option_char = getopt(argc, argv, OPTION_STRING); option_char != -1;
          option_char = getopt(argc, argv, OPTION_STRING)) {
         switch (option_char) {
@@ -1051,7 +1056,7 @@ void bench_parse_args(int argc, char *const *const argv)
                                                              MAX_THREAD_COUNT, "threads");
             break;
         case 'C':
-            gs_is_pinning_requested = 1;
+            is_pinning_requested = 1;
             if (strcmp(optarg, "none") == 0) {
                 free(gs_conf_pinned_cpu_ids);
                 gs_conf_pinned_cpu_ids = NULL;
@@ -1093,7 +1098,7 @@ void bench_parse_args(int argc, char *const *const argv)
                                                       "backoff_max_ns");
             break;
         case 'S':
-            gs_conf_timerslack_ns = parse_bounded_int(optarg, 0, INT_MAX, "timer_slack");
+            timer_slack_ns = parse_bounded_int(optarg, 0, INT_MAX, "timer_slack");
             break;
         case 'F':
             gs_conf_output_format = parse_output_format(optarg);
@@ -1127,13 +1132,13 @@ void bench_parse_args(int argc, char *const *const argv)
         exit(EXIT_FAILURE);
     }
 
-    if (gs_conf_timerslack_ns >= 0 &&
-        prctl(PR_SET_TIMERSLACK, (unsigned long)gs_conf_timerslack_ns, 0, 0, 0) != 0) {
+    if (timer_slack_ns >= 0 &&
+        prctl(PR_SET_TIMERSLACK, (unsigned long)timer_slack_ns, 0, 0, 0) != 0) {
         perror("prctl(PR_SET_TIMERSLACK)");
         exit(EXIT_FAILURE);
     }
 
-    if (gs_is_pinning_requested == 0) {
+    if (is_pinning_requested == 0) {
         select_fastest_core_class();
     }
     map_placement_pool();
@@ -1244,7 +1249,7 @@ void bench_warm_up_all(void)
     }
 }
 
-void bench_run_all(struct bench_results *const mut_results_nullable)
+void bench_run_all(struct bench_results *mut_results_nullable)
 {
     if (mut_results_nullable == NULL) {
         return;
@@ -1266,9 +1271,9 @@ void bench_run_all(struct bench_results *const mut_results_nullable)
                 printf("\n");
             }
 
-            const struct contender_measurement measurement =
-                run_contender(get_placement_page_objects(placement_page),
-                              gs_contenders[lock_id].worker_routine, 1);
+            struct contended_objects *objects = get_placement_page_objects(placement_page);
+            void *(*worker_routine)(void *mut_arg) = gs_contenders[lock_id].worker_routine;
+            struct contender_measurement measurement = run_contender(objects, worker_routine, 1);
 
             print_contender_measurement(lock_id, run_position, placement_page, &measurement);
             mut_results_nullable->elapsed_ms[lock_id] = measurement.elapsed_ms;
@@ -1279,7 +1284,7 @@ void bench_run_all(struct bench_results *const mut_results_nullable)
     }
 }
 
-void bench_print_summary(const struct bench_results *const results_nullable)
+void bench_print_summary(const struct bench_results *results_nullable)
 {
     static const enum bench_lock s_summary_order[BENCH_LOCK_COUNT] = {
         BENCH_LOCK_TTAS,
