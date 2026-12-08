@@ -5,6 +5,7 @@ MK_PROJECT := $(firstword $(MAKEFILE_LIST))
 # toolchain, and LLVM=1 (or LLVM=-<version>, LLVM=<dir>/) switches to clang and lld. CC= still
 # overrides both.
 CROSS_COMPILE ?=
+SYSROOT ?=
 MK_CC_ORIGIN := $(origin CC)
 ifneq ($(LLVM),)
 ifneq ($(words $(filter 0 1 -% %/,$(LLVM))) $(words $(LLVM)),1 1)
@@ -15,14 +16,10 @@ ifneq ($(filter-out 0,$(LLVM)),)
 MK_LLVM_PREFIX := $(if $(filter %/,$(LLVM)),$(LLVM))
 MK_LLVM_SUFFIX := $(if $(filter -%,$(LLVM)),$(LLVM))
 MK_CROSS_TRIPLE := $(patsubst %-,%,$(notdir $(CROSS_COMPILE)))
-MK_CROSS_SYSROOT := $(if $(CROSS_COMPILE),$(shell \
-	$(CROSS_COMPILE)gcc -print-sysroot 2> /dev/null))
 ifneq ($(filter default undefined,$(MK_CC_ORIGIN)),)
 CC := $(MK_LLVM_PREFIX)clang$(MK_LLVM_SUFFIX)$(if \
-	$(MK_CROSS_TRIPLE), --target=$(MK_CROSS_TRIPLE))$(if \
-	$(MK_CROSS_SYSROOT), --sysroot=$(MK_CROSS_SYSROOT))
+	$(MK_CROSS_TRIPLE), --target=$(MK_CROSS_TRIPLE))
 endif
-LDFLAGS += -fuse-ld=lld$(MK_LLVM_SUFFIX)
 else ifneq ($(and $(CROSS_COMPILE),$(filter default undefined,$(MK_CC_ORIGIN))),)
 CC := $(CROSS_COMPILE)gcc
 else
@@ -157,13 +154,37 @@ endif
 endif
 endif
 
+mk_shell_quote = '$(subst ','"'"',$(1))'
+MK_USER_SYSROOT := $(SYSROOT)
+ifneq ($(strip $(MK_USER_SYSROOT)),)
+ifneq ($(shell test -d $(call mk_shell_quote,$(MK_USER_SYSROOT)) && printf yes),yes)
+$(error SYSROOT=$(MK_USER_SYSROOT) is not a directory)
+endif
+else ifneq ($(and $(MK_CROSS_TRIPLE),$(filter default undefined,$(MK_CC_ORIGIN))),)
+MK_USER_SYSROOT := $(shell \
+    compiler=$(call mk_shell_quote,$(CROSS_COMPILE)gcc); \
+    sysroot=$$("$$compiler" -print-sysroot 2>/dev/null); \
+    if [ -d "$$sysroot" ] && [ "$$sysroot" != / ]; then \
+        printf '%s' "$$sysroot"; \
+    else \
+        libc=$$("$$compiler" -print-file-name=libc.so 2>/dev/null); \
+        if [ "$${libc#/}" != "$$libc" ] && [ -f "$$libc" ]; then \
+            libc=$$(realpath -ms -- "$$libc"); \
+            printf '%s\n' "$$libc" | sed -En \
+                's#^(.*)/usr/lib(32|64)?(/[^/]+)?/libc\.so$$#\1#p; t; \
+                 s#^(.*)/lib(32|64)?(/[^/]+)?/libc\.so$$#\1#p'; \
+        fi; \
+    fi)
+endif
+MK_USER_CC := $(CC)$(if $(MK_USER_SYSROOT), --sysroot=$(call mk_shell_quote,$(MK_USER_SYSROOT)))
+
 MK_COMPILER_TARGET := $(strip $(shell printf '%s\n' \
     '#if defined(__x86_64__)' x86_64 '#elif defined(__aarch64__)' aarch64 \
     '#elif defined(__riscv) && __riscv_xlen == 64' riscv64 \
     '#elif defined(__riscv) && __riscv_xlen == 32' riscv32 '#else' unknown '#endif' \
     '#ifdef __linux__' os_linux '#else' os_other '#endif' \
     '#if defined(__clang__)' clang '#elif defined(__GNUC__)' gcc '#else' unknown '#endif' | \
-    $(CC) $(CFLAGS) -E -P -x c -))
+    $(MK_USER_CC) $(CFLAGS) -E -P -x c -))
 ifneq ($(.SHELLSTATUS),0)
 $(error cannot query the target of CC=$(CC). Check that the compiler and requested flags are available)
 endif
@@ -186,9 +207,13 @@ endif
 endif
 
 MK_TARGET := $(MK_ARCH)-linux-$(MK_FAMILY)
+MK_LINK_DRIVER := $(if $(filter clang,$(MK_FAMILY)),lld$(MK_LLVM_SUFFIX),bfd)
+MK_LDFLAGS := $(if $(filter -fuse-ld=%,$(LDFLAGS)),,-fuse-ld=$(MK_LINK_DRIVER)) $(LDFLAGS)
+MK_GPROF := $(if $(filter gcc,$(MK_FAMILY)),-pg)
 MK_CC_PATH := $(shell command -v $(firstword $(CC)) 2> /dev/null)
-MK_CC_HASH := $(shell printf '%s\n' '$(CC)' '$(CFLAGS)' '$(LDFLAGS)' | md5sum | cut -c1-8)
-MK_PROBE := $(BUILD_DIR)/$(MK_TARGET)/probe-$(MK_CC_HASH).mk
+MK_CC_HASH := $(shell printf '%s\n' $(call mk_shell_quote,$(MK_USER_CC)) \
+    $(call mk_shell_quote,$(CFLAGS)) $(call mk_shell_quote,$(MK_LDFLAGS)) | md5sum | cut -c1-8)
+MK_PROBE := $(BUILD_DIR)/$(MK_TARGET)/probe.mk
 
 MK_DEBUG_CFLAGS := \
 	-O0 -ggdb3 -fdebug-macro -fno-builtin -fno-inline -fno-omit-frame-pointer \
@@ -197,8 +222,8 @@ MK_DEBUG_CFLAGS := \
 	-mbranch-protection=none -fno-ret-protector -U_FORTIFY_SOURCE -ffp-contract=off \
 	-mno-relax -fno-eliminate-unused-debug-types -fkeep-inline-functions \
 	-fkeep-static-functions -fkeep-persistent-storage-variables -grecord-gcc-switches \
-	-pg -fno-pie
-MK_DEBUG_LDFLAGS := -pg -no-pie -rdynamic -Wl,--build-id
+	$(MK_GPROF) -fno-pie
+MK_DEBUG_LDFLAGS := $(MK_GPROF) -no-pie -rdynamic -Wl,--build-id
 MK_RELEASE_CFLAGS := \
 	-O2 -g -fexceptions -fasynchronous-unwind-tables -fstack-protector-strong \
 	-fstack-clash-protection -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer \
@@ -218,7 +243,7 @@ MK_STATIC_DROP_release := -pie
 mk_probe_compile = \
 	acc=; drop=; \
 	for flag in $(3); do \
-	    if $(CC) -Werror $$acc $$flag -x c -c /dev/null \
+	    if $(MK_USER_CC) -Werror $$acc $$flag -x c -c /dev/null \
 	        -o $(@D)/probe.o > /dev/null 2>&1; then \
 	        acc="$$acc $$flag"; \
 	        printf '$(1) += %s\n' "$$flag" >> $@.tmp; \
@@ -233,8 +258,8 @@ mk_probe_link = \
 	acc=; drop=; \
 	for flag in $(3); do \
 	    if printf 'int main(void) { return 0; }\n' | \
-	        $(CC) -Werror $(4) $$acc $$flag -x c - -o $(@D)/probe.out \
-	            $(LDFLAGS) -Wl,--fatal-warnings > /dev/null 2>&1; then \
+	        $(MK_USER_CC) -Werror $(4) $$acc $$flag -x c - -o $(@D)/probe.out \
+	            $(MK_LDFLAGS) -Wl,--fatal-warnings > /dev/null 2>&1; then \
 	        acc="$$acc $$flag"; \
 	        printf '$(1) += %s\n' "$$flag" >> $@.tmp; \
 	    else \
@@ -244,23 +269,28 @@ mk_probe_link = \
 	echo "=> $(2):$$acc"; \
 	[ -z "$$drop" ] || echo "=> $(2) dropped:$$drop"
 
+include $(MK_PROBE)
+ifneq ($(MK_PROBED_TOOLCHAIN),$(MK_CC_HASH))
+.PHONY: mk-refresh-probe
+$(MK_PROBE): mk-refresh-probe
+endif
 $(MK_PROBE): $(MK_FILE) $(MK_CC_PATH)
 	@mkdir -p $(@D)
-	@if ! $(CC) -Werror -x c -c /dev/null -o $(@D)/probe.o > /dev/null 2>&1; then \
-	    echo "CC=$(CC) cannot compile an empty file with -Werror;"; \
+	@if ! $(MK_USER_CC) -Werror -x c -c /dev/null -o $(@D)/probe.o > /dev/null 2>&1; then \
+	    echo "CC=$(MK_USER_CC) cannot compile an empty file with -Werror;"; \
 	    echo "pass link-only flags such as -fuse-ld in LDFLAGS"; \
 	    exit 1; \
 	fi
-	@printf 'MK_PROBED_CC := %s\n' '$(CC)' > $@.tmp
-	@ver=$$($(CC) -dumpfullversion 2> /dev/null || $(CC) -dumpversion); \
-	echo "=> target: $(MK_TARGET), $(CC) $$ver"; \
+	@printf 'MK_PROBED_TOOLCHAIN := %s\n' '$(MK_CC_HASH)' > $@.tmp
+	@ver=$$($(MK_USER_CC) -dumpfullversion 2> /dev/null || $(MK_USER_CC) -dumpversion); \
+	echo "=> target: $(MK_TARGET), $(MK_USER_CC) $$ver"; \
 	echo "=> common flags: $(strip $(MK_COMMON_CFLAGS))"; \
 	$(call mk_probe_compile,MK_DEBUG_CFLAGS_OK,debug,$(MK_DEBUG_CFLAGS)); \
 	$(call mk_probe_link,MK_DEBUG_LDFLAGS_OK,debug link,$(MK_DEBUG_LDFLAGS),-fno-pie); \
 	$(call mk_probe_compile,MK_RELEASE_CFLAGS_OK,release,$(MK_RELEASE_CFLAGS)); \
 	$(call mk_probe_link,MK_RELEASE_LDFLAGS_OK,release link,$(MK_RELEASE_LDFLAGS),-fPIE); \
 	if printf 'int main(void) { return 0; }\n' | \
-	    $(CC) -O2 $(MK_LTO_$(MK_FAMILY)) -x c - -o $(@D)/probe.out $(LDFLAGS) \
+	    $(MK_USER_CC) -O2 $(MK_LTO_$(MK_FAMILY)) -x c - -o $(@D)/probe.out $(MK_LDFLAGS) \
 	        > /dev/null 2>&1; then \
 	    printf 'MK_LTO_OK := %s\n' '$(MK_LTO_$(MK_FAMILY))' >> $@.tmp; \
 	    echo "=> release link-time optimization (LTO): $(MK_LTO_$(MK_FAMILY))"; \
@@ -270,13 +300,11 @@ $(MK_PROBE): $(MK_FILE) $(MK_CC_PATH)
 	rm -f $(@D)/probe.o $(@D)/probe.out
 	@mv $@.tmp $@
 
-include $(MK_PROBE)
-
 ifneq ($(filter sanitize check,$(patsubst all,$(MK_ALL_$(PROFILE)),$(MK_GOALS))),)
 MK_SANITIZE_OK := $(shell \
 	probe=$$(mktemp) || exit 0; \
 	printf 'int main(void) { return 0; }\n' | \
-	    $(CC) -fsanitize=$(SANITIZE) -x c - -o "$$probe" > /dev/null 2>&1 && echo yes; \
+	    $(MK_USER_CC) -fsanitize=$(SANITIZE) -x c - -o "$$probe" > /dev/null 2>&1 && echo yes; \
 	rm -f "$$probe")
 endif
 
@@ -309,14 +337,14 @@ MK_MODES := debug sanitize release
 define mk_mode_rules
 $(BUILD_DIR)/$(MK_TARGET)/$(1)/%.o: %.c $(MK_PROJECT) $(MK_FILE) $(MK_PROBE)
 	@mkdir -p $$(@D)
-	$$(CC) $$(MK_COMMON_CFLAGS) $$(MK_CFLAGS_$(1)) -MMD -MP $$(CFLAGS) -c $$< -o $$@
+	$$(MK_USER_CC) $$(MK_COMMON_CFLAGS) $$(MK_CFLAGS_$(1)) -MMD -MP $$(CFLAGS) -c $$< -o $$@
 endef
 
 define mk_prog_rules
 $(call mk_bin,$(1),$(2)): $(call mk_objs,$(1),$(call mk_srcs,$(2)) $(LIB_SRCS))
 	@mkdir -p $$(@D)
-	$$(CC) $$(MK_CFLAGS_$(1)) $$(CFLAGS) $$^ -o $$@ \
-		$$(call mk_ldflags,$(1),$(2)) $$(LDFLAGS_EXTRA) $$(LDFLAGS) $$(LDLIBS)
+	$$(MK_USER_CC) $$(MK_CFLAGS_$(1)) $$(CFLAGS) $$^ -o $$@ \
+		$$(call mk_ldflags,$(1),$(2)) $$(LDFLAGS_EXTRA) $$(MK_LDFLAGS) $$(LDLIBS)
 endef
 
 $(foreach m,$(MK_MODES),$(eval $(call mk_mode_rules,$(m))))
@@ -325,7 +353,7 @@ $(foreach p,$(PROGRAMS),$(eval $(p): $(call mk_bin,$(PROFILE),$(p))))
 
 # Facts that scripts/audit-binaries.py checks each program against, one programs.json per mode.
 mk_bool = $(if $(1),true,false)
-mk_fact = {"path": "$(1)", "c": true, "gprof": true, \
+mk_fact = {"path": "$(1)", "c": true, "gprof": $(call mk_bool,$(filter -pg,$(MK_DEBUG_CFLAGS_OK))), \
 	"static": $(call mk_bool,$($(1)_STATIC)), "hosted": true}
 mk_manifest_entries = $(subst }$(space){,}$(comma)$(newline)    {,$(foreach \
 	p,$(MK_PROGRAMS_$(1)),$(call mk_fact,$(p))))
@@ -363,10 +391,10 @@ sanitize: $(foreach p,$(MK_PROGRAMS_sanitize),$(call mk_bin,sanitize,$(p)))
 else
 sanitize:
 ifeq ($(MK_GOALS),sanitize)
-	@echo "error: $(CC) cannot link -fsanitize=$(SANITIZE) for $(MK_TARGET)" >&2
+	@echo "error: $(MK_USER_CC) cannot link -fsanitize=$(SANITIZE) for $(MK_TARGET)" >&2
 	@exit 1
 else
-	@echo "=> sanitize ($(SANITIZE)): skipped, $(CC) cannot link -fsanitize=$(SANITIZE)"
+	@echo "=> sanitize ($(SANITIZE)): skipped, $(MK_USER_CC) cannot link -fsanitize=$(SANITIZE)"
 endif
 endif
 
@@ -384,10 +412,13 @@ endif
 # GCC-only flags that clang tools reject; every compile database leaves them out.
 MK_CLANG_DROP := -fkeep-inline-functions -fkeep-static-functions
 mk_json_list = $(subst $(space),$(comma)$(space),$(strip $(foreach a,$(1),"$(a)")))
-mk_compdb_args = $(CC) $(filter-out $(2),$(MK_COMMON_CFLAGS) $(MK_CFLAGS_$(PROFILE)) $(CFLAGS)) \
+mk_compdb_args = $(filter-out $(2),$(MK_COMMON_CFLAGS) $(MK_CFLAGS_$(PROFILE)) $(CFLAGS)) \
 	-c $(1) -o $(call mk_objs,$(PROFILE),$(1))
+mk_json_arg = "$(subst ",\",$(subst \,\\,$(1)))"
+mk_compdb_sysroot = $(if $(MK_USER_SYSROOT),$(call mk_json_arg,--sysroot=$(MK_USER_SYSROOT))$(comma) )
 mk_compdb_entry = {"directory": "$(CURDIR)", "file": "$(CURDIR)/$(1)", \
-	"arguments": [$(call mk_json_list,$(call mk_compdb_args,$(1),$(2)))]}
+	"arguments": [$(call mk_json_list,$(CC))$(comma) $(mk_compdb_sysroot)$(call \
+	    mk_json_list,$(call mk_compdb_args,$(1),$(2)))]}
 
 compdb: compile_commands.json $(EXTRA_COMPDB)
 
@@ -443,10 +474,10 @@ unused:
 
 MK_CROSS := $(if $(and $(filter Linux,$(MK_HOST_OS)),$(filter $(MK_HOST_ARCH),$(MK_ARCH))),,yes)
 MK_FLAG_SYSROOT := $(patsubst --sysroot=%,%,$(filter --sysroot=%,$(CC) $(CFLAGS) $(LDFLAGS)))
-MK_SYSROOT := $(if $(MK_CROSS),$(or $(MK_FLAG_SYSROOT),$(shell \
-	$(CC) -print-sysroot 2> /dev/null)))
+MK_SYSROOT := $(if $(MK_CROSS),$(or $(MK_USER_SYSROOT),$(MK_FLAG_SYSROOT),$(shell \
+	$(MK_USER_CC) -print-sysroot 2> /dev/null)))
 MK_QEMU := $(if $(MK_CROSS),$(shell command -v qemu-$(MK_ARCH) 2> /dev/null))
-EMULATOR ?= $(if $(MK_QEMU),qemu-$(MK_ARCH) -cpu max$(if $(MK_SYSROOT), -L $(MK_SYSROOT)))
+EMULATOR ?= $(if $(MK_QEMU),qemu-$(MK_ARCH) -cpu max$(if $(MK_SYSROOT), -L $(call mk_shell_quote,$(MK_SYSROOT))))
 MK_CAN_RUN := $(if $(MK_CROSS),$(if $(EMULATOR),yes),yes)
 MK_CHECK_MODES := debug $(if $(filter yes,$(MK_SANITIZE_OK)),sanitize) release
 MK_TEST_ENV := ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1
@@ -588,7 +619,7 @@ help:
 	    '' \
 	    'goals:' \
 	    '  all           debug and sanitize builds, or release with PROFILE=release' \
-	    '  debug         -O0, full debug info, -pg, no default hardening, no PIE' \
+	    '  debug         -O0, full debug info, gprof with GCC, no default hardening, no PIE' \
 	    '  sanitize      the debug flags plus -fsanitize=SANITIZE' \
 	    '  release       -O2, hardened, PIE, link-time optimization (LTO)' \
 	    '  index         compile_commands.json with the PROFILE flags, tags and cscope.out' \
@@ -613,6 +644,7 @@ help:
 	    '  SANITIZE=<list>        sanitizers, comma-separated (default address,undefined)' \
 	    '  CROSS_COMPILE=<prefix> cross toolchain prefix, e.g. aarch64-linux-gnu- (gcc)' \
 	    '  LLVM=1                 clang and lld; with CROSS_COMPILE, its target and sysroot' \
+	    '  SYSROOT=<dir>          headers and libraries for user programs and QEMU user mode' \
 	    '  CC=<compiler>          default: host cc; name a compiler to override it' \
 	    '  TARGET_ARCH=<arch>     verify the architecture named here against the compiler' \
 	    '  EMULATOR=<command>     cross test runner (default qemu-<arch> -L <sysroot>)' \
@@ -629,6 +661,6 @@ list:
 completion-list:
 	@printf '%s\n' $(MK_STANDARD_GOALS) $(PROGRAMS) $(EXTRA_COMPLETION_GOALS) \
 	    PROFILE=debug PROFILE=release SANITIZE=address,undefined \
-	    CROSS_COMPILE= LLVM=0 LLVM=1 CC= TARGET_ARCH= EMULATOR= $(EXTRA_COMPLETION_OPTIONS)
+	    CROSS_COMPILE= LLVM=0 LLVM=1 CC= SYSROOT= TARGET_ARCH= EMULATOR= $(EXTRA_COMPLETION_OPTIONS)
 
 endif

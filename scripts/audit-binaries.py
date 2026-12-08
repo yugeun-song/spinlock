@@ -8,6 +8,7 @@ name is known here. When both layouts exist, the nested profile manifest takes p
 """
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -128,16 +129,46 @@ def mode_directories(bin_root):
             yield directory, target['arch'], target['cc'], mode
 
 
+def readelf_for(arch, family):
+    if family == 'clang':
+        names = ['llvm-readelf']
+        for directory in os.get_exec_path():
+            versions = sorted(
+                (
+                    path for path in Path(directory).glob('llvm-readelf-*')
+                    if path.name.rsplit('-', 1)[1].isdigit()
+                ),
+                key=lambda path: int(path.name.rsplit('-', 1)[1]),
+                reverse=True,
+            )
+            names.extend(str(path) for path in versions)
+        vendor = 'LLVM'
+    else:
+        names = (f'{arch}-linux-gnu-readelf', 'greadelf', 'readelf')
+        vendor = 'GNU'
+    for name in names:
+        tool = shutil.which(name)
+        if tool is None:
+            continue
+        try:
+            result = subprocess.run(
+                [tool, '--version'], capture_output=True, text=True, timeout=5, check=False
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode == 0 and vendor in result.stdout:
+            return tool
+    return None
+
+
 def main():
     bin_root = Path(sys.argv[1] if len(sys.argv) > 1 else 'bin')
-    tool = shutil.which('llvm-readelf') or shutil.which('readelf')
-    if tool is None:
-        print('=> audit: skipped, neither llvm-readelf nor readelf found')
-        return 0
     if not bin_root.is_dir():
         print(f'=> audit: skipped, no {bin_root}/ yet')
         return 0
 
+    tools = {}
+    missing_tools = 0
     checked = 0
     failed = 0
     skipped = 0
@@ -148,6 +179,15 @@ def main():
         if not manifest_path.is_file():
             print(f'{mode_label}: no programs.json; build this mode again to audit it')
             stale += 1
+            continue
+        key = (arch, cc)
+        if key not in tools:
+            tools[key] = readelf_for(arch, cc)
+        tool = tools[key]
+        if tool is None:
+            missing_tools += 1
+            required = 'llvm-readelf' if cc == 'clang' else 'GNU readelf'
+            print(f'{mode_label}: {required} is required to audit {cc} output')
             continue
         manifest = json.loads(manifest_path.read_text())
         facts_by_path = {entry['path']: entry for entry in manifest.get('programs', [])}
@@ -175,6 +215,9 @@ def main():
         skipped_text += (
             f', {count_text(stale, "directory", "directories")} without programs.json skipped'
         )
+    if missing_tools:
+        print(f'=> audit: missing the required reader for {missing_tools} build directories')
+        return 1
     if failed:
         print(f'=> audit: {failed} of {count_text(checked, "ELF program")} failed{skipped_text}')
         return 1

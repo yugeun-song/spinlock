@@ -32,6 +32,17 @@ line for a different target. `TARGET_ARCH=` can assert the requested architectur
 The build checks the compiler's actual Linux target, then compiles and links the
 requested sources. A target mismatch or a compiler or linker error stops the build. An explicit `sanitize` goal also fails if its runtime cannot link.
 
+For Clang cross builds, `LLVM=1 CROSS_COMPILE=<prefix>` derives the target
+and sysroot from the matching GCC toolchain. Set `SYSROOT=<dir>` to select
+headers and libraries explicitly. The same sysroot is used by QEMU user mode.
+
+GNU builds use BFD and GNU `readelf`, and Debug uses gprof where it links.
+Clang builds use LLD and `llvm-readelf`. Use GDB for GCC output and LLDB for
+Clang output. On targets with the Clang XRay runtime, build with
+`CFLAGS=-fxray-instrument LDFLAGS=-fxray-instrument`, set
+`XRAY_OPTIONS="patch_premain=true xray_mode=xray-basic"` when running the binary
+and analyze its trace with `llvm-xray account --instr_map=<binary> <trace>`.
+
 Run `source scripts/shell-completion.sh` in Bash or Zsh from the repository,
 then use Tab after `make` for goals, build targets and options such as
 `PROFILE=`. Use `make help` for command descriptions.
