@@ -5,6 +5,7 @@ MK_PROJECT := $(firstword $(MAKEFILE_LIST))
 # toolchain, and LLVM=1 (or LLVM=-<version>, LLVM=<dir>/) switches to clang and lld. CC= still
 # overrides both.
 CROSS_COMPILE ?=
+MK_CC_ORIGIN := $(origin CC)
 ifneq ($(LLVM),)
 ifneq ($(words $(filter 0 1 -% %/,$(LLVM))) $(words $(LLVM)),1 1)
 $(error LLVM takes 0, 1, -<version>, or <dir>/, not '$(LLVM)')
@@ -16,14 +17,16 @@ MK_LLVM_SUFFIX := $(if $(filter -%,$(LLVM)),$(LLVM))
 MK_CROSS_TRIPLE := $(patsubst %-,%,$(notdir $(CROSS_COMPILE)))
 MK_CROSS_SYSROOT := $(if $(CROSS_COMPILE),$(shell \
 	$(CROSS_COMPILE)gcc -print-sysroot 2> /dev/null))
-ifeq ($(origin CC),default)
+ifneq ($(filter default undefined,$(MK_CC_ORIGIN)),)
 CC := $(MK_LLVM_PREFIX)clang$(MK_LLVM_SUFFIX)$(if \
 	$(MK_CROSS_TRIPLE), --target=$(MK_CROSS_TRIPLE))$(if \
 	$(MK_CROSS_SYSROOT), --sysroot=$(MK_CROSS_SYSROOT))
 endif
 LDFLAGS += -fuse-ld=lld$(MK_LLVM_SUFFIX)
-else ifeq ($(origin CC),default)
+else ifneq ($(and $(CROSS_COMPILE),$(filter default undefined,$(MK_CC_ORIGIN))),)
 CC := $(CROSS_COMPILE)gcc
+else
+CC ?= cc
 endif
 
 PROFILE ?= debug
@@ -130,28 +133,69 @@ ifneq ($(filter-out $(MK_NO_CC_GOALS),$(MK_GOALS)),)
 ifeq ($(shell printf '%s' '$(SANITIZE)' | grep -Eq '^[a-z0-9,_-]+$$' && echo ok),)
 $(error SANITIZE contains invalid characters: '$(SANITIZE)')
 endif
-MK_TRIPLE := $(shell $(CC) -dumpmachine 2> /dev/null)
-ifeq ($(MK_TRIPLE),)
-$(error CC=$(CC) did not answer -dumpmachine; check that it is installed)
+mk_arch_name = $(if $(filter amd64 x64,$(1)),x86_64,$(if $(filter arm64,$(1)),aarch64,$(1)))
+MK_HOST_ARCH := $(call mk_arch_name,$(shell uname -m))
+MK_HOST_OS := $(shell uname -s)
+MK_PREFIX_ARCH := $(call mk_arch_name,$(firstword $(subst -, ,$(notdir $(CROSS_COMPILE)))))
+MK_REQUESTED_ARCH := $(or $(TARGET_ARCH),$(MK_PREFIX_ARCH))
+ifneq ($(and $(TARGET_ARCH),$(MK_PREFIX_ARCH)),)
+ifneq ($(TARGET_ARCH),$(MK_PREFIX_ARCH))
+$(error TARGET_ARCH=$(TARGET_ARCH) disagrees with CROSS_COMPILE=$(CROSS_COMPILE))
 endif
-ifeq ($(findstring -linux,$(MK_TRIPLE)),)
-$(error CC=$(CC) targets $(MK_TRIPLE), but this project builds for Linux only)
 endif
-MK_ARCH := $(firstword $(subst -, ,$(MK_TRIPLE)))
+ifeq ($(MK_REQUESTED_ARCH)$(filter command,$(MK_CC_ORIGIN)),)
+ifneq ($(MK_HOST_OS),Linux)
+$(error no native build for $(MK_HOST_OS)/$(MK_HOST_ARCH); this project targets Linux. Set a Linux cross compiler with CROSS_COMPILE= or CC=)
+endif
+MK_REQUESTED_ARCH := $(MK_HOST_ARCH)
+endif
 ifneq ($(strip $(SUPPORTED_ARCHES)),)
-ifeq ($(filter $(MK_ARCH),$(SUPPORTED_ARCHES)),)
-$(error unsupported target architecture '$(MK_ARCH)'; supported: $(SUPPORTED_ARCHES))
+ifneq ($(MK_REQUESTED_ARCH),)
+ifeq ($(filter $(MK_REQUESTED_ARCH),$(SUPPORTED_ARCHES)),)
+$(error no build for $(MK_REQUESTED_ARCH)-linux; supported architectures: $(SUPPORTED_ARCHES))
 endif
 endif
-MK_FAMILY := $(strip $(shell printf '%s\n' \
-	'#if defined(__clang__)' clang '#elif defined(__GNUC__)' gcc \
-	'#else' unknown '#endif' | $(CC) -E -P -x c - 2> /dev/null))
-ifneq ($(words $(filter gcc clang,$(MK_FAMILY))) $(words $(MK_FAMILY)),1 1)
-$(error CC=$(CC) is neither GCC nor Clang (detected '$(MK_FAMILY)'))
 endif
+
+MK_COMPILER_TARGET := $(strip $(shell printf '%s\n' \
+    '#if defined(__x86_64__)' x86_64 '#elif defined(__aarch64__)' aarch64 \
+    '#elif defined(__riscv) && __riscv_xlen == 64' riscv64 \
+    '#elif defined(__riscv) && __riscv_xlen == 32' riscv32 '#else' unknown '#endif' \
+    '#ifdef __linux__' os_linux '#else' os_other '#endif' \
+    '#if defined(__clang__)' clang '#elif defined(__GNUC__)' gcc '#else' unknown '#endif' | \
+    $(CC) $(CFLAGS) -E -P -x c -))
+ifneq ($(.SHELLSTATUS),0)
+$(error cannot query the target of CC=$(CC). Check that the compiler and requested flags are available)
+endif
+MK_ARCH := $(word 1,$(MK_COMPILER_TARGET))
+MK_TARGET_OS := $(word 2,$(MK_COMPILER_TARGET))
+MK_FAMILY := $(word 3,$(MK_COMPILER_TARGET))
+ifneq ($(MK_TARGET_OS),os_linux)
+$(error CC=$(CC) does not target Linux; choose a Linux compiler and sysroot)
+endif
+ifeq ($(filter gcc clang,$(MK_FAMILY)),)
+$(error CC=$(CC) must be GCC or Clang)
+endif
+ifeq ($(filter $(MK_ARCH),$(or $(SUPPORTED_ARCHES),x86_64 aarch64 riscv64 riscv32)),)
+$(error unsupported compiler target architecture '$(MK_ARCH)'; supported: $(or $(SUPPORTED_ARCHES),x86_64 aarch64 riscv64 riscv32))
+endif
+ifneq ($(MK_REQUESTED_ARCH),)
+ifneq ($(MK_ARCH),$(MK_REQUESTED_ARCH))
+$(error requested $(MK_REQUESTED_ARCH)-linux, but CC=$(CC) produces $(MK_ARCH)-linux. Select the matching compiler and target flags)
+endif
+endif
+
 MK_TARGET := $(MK_ARCH)-linux-$(MK_FAMILY)
+MK_LINK_OK := $(shell \
+    work=$$(mktemp -d) || exit 1; \
+    trap 'rm -f "$$work/probe"; rmdir "$$work"' EXIT; \
+    printf '%s\n' '#include <stdio.h>' 'int main(void) { return puts("") == EOF; }' | \
+        $(CC) $(CFLAGS) -std=$(STD) -x c - -x none $(LDFLAGS) -o "$$work/probe" >&2 && echo yes)
+ifneq ($(MK_LINK_OK),yes)
+$(error cannot build $(MK_TARGET) with CC=$(CC). The compile/link probe above reports the missing or incompatible tool, headers, startup files or libraries)
+endif
 MK_CC_PATH := $(shell command -v $(firstword $(CC)) 2> /dev/null)
-MK_CC_HASH := $(shell printf '%s' '$(CC)' | md5sum | cut -c1-8)
+MK_CC_HASH := $(shell printf '%s\n' '$(CC)' '$(CFLAGS)' '$(LDFLAGS)' | md5sum | cut -c1-8)
 MK_PROBE := $(BUILD_DIR)/$(MK_TARGET)/probe-$(MK_CC_HASH).mk
 
 MK_DEBUG_CFLAGS := \
@@ -326,7 +370,12 @@ sanitize: $(foreach p,$(MK_PROGRAMS_sanitize),$(call mk_bin,sanitize,$(p)))
 	@$(if $(filter sanitize,$(MK_GOALS)),$(mk_refresh_compdb))
 else
 sanitize:
+ifeq ($(MK_GOALS),sanitize)
+	@echo "error: $(CC) cannot link -fsanitize=$(SANITIZE) for $(MK_TARGET)" >&2
+	@exit 1
+else
 	@echo "=> sanitize ($(SANITIZE)): skipped, $(CC) cannot link -fsanitize=$(SANITIZE)"
+endif
 endif
 
 release: $(foreach p,$(MK_PROGRAMS_release),$(call mk_bin,release,$(p))) $(EXTRA_RELEASE)
@@ -400,8 +449,7 @@ unused:
 	    echo "=> unused (cppcheck): skipped, $(CPPCHECK) not found"; \
 	fi
 
-MK_HOST_ARCH := $(shell uname -m)
-MK_CROSS := $(if $(filter $(MK_HOST_ARCH),$(MK_ARCH)),,yes)
+MK_CROSS := $(if $(and $(filter Linux,$(MK_HOST_OS)),$(filter $(MK_HOST_ARCH),$(MK_ARCH))),,yes)
 MK_FLAG_SYSROOT := $(patsubst --sysroot=%,%,$(filter --sysroot=%,$(CC) $(CFLAGS) $(LDFLAGS)))
 MK_SYSROOT := $(if $(MK_CROSS),$(or $(MK_FLAG_SYSROOT),$(shell \
 	$(CC) -print-sysroot 2> /dev/null)))
@@ -573,7 +621,8 @@ help:
 	    '  SANITIZE=<list>        sanitizers, comma-separated (default address,undefined)' \
 	    '  CROSS_COMPILE=<prefix> cross toolchain prefix, e.g. aarch64-linux-gnu- (gcc)' \
 	    '  LLVM=1                 clang and lld; with CROSS_COMPILE, its target and sysroot' \
-	    '  CC=<compiler>          any compiler command; overrides CROSS_COMPILE and LLVM' \
+	    '  CC=<compiler>          default: host cc; name a compiler to override it' \
+	    '  TARGET_ARCH=<arch>     verify the architecture named here against the compiler' \
 	    '  EMULATOR=<command>     cross test runner (default qemu-<arch> -L <sysroot>)' \
 	    $(EXTRA_HELP_VARIABLES) \
 	    '' \
@@ -588,6 +637,6 @@ list:
 completion-list:
 	@printf '%s\n' $(MK_STANDARD_GOALS) $(PROGRAMS) $(EXTRA_COMPLETION_GOALS) \
 	    PROFILE=debug PROFILE=release SANITIZE=address,undefined \
-	    CROSS_COMPILE= LLVM=0 LLVM=1 CC= EMULATOR= $(EXTRA_COMPLETION_OPTIONS)
+	    CROSS_COMPILE= LLVM=0 LLVM=1 CC= TARGET_ARCH= EMULATOR= $(EXTRA_COMPLETION_OPTIONS)
 
 endif
