@@ -92,7 +92,7 @@ run-goals-in-order:
 else
 
 .DEFAULT_GOAL := all
-.PHONY: $(MK_STANDARD_GOALS) $(PROGRAMS) FORCE
+.PHONY: $(MK_STANDARD_GOALS) $(PROGRAMS) FORCE completion-list
 
 comma := ,
 empty :=
@@ -122,7 +122,7 @@ MK_TOOL_OUTPUTS := \
 MK_CACHES := .cache
 
 MK_NO_CC_GOALS := \
-	clean clean-index distclean format format-check check-column-limit audit list help \
+	clean clean-index distclean format format-check check-column-limit audit list help completion-list \
 	tags cscope
 
 ifneq ($(filter-out $(MK_NO_CC_GOALS),$(MK_GOALS)),)
@@ -579,9 +579,15 @@ help:
 	    '' \
 	    'Each mode builds into bin/<target>/<mode>/ from build/<target>/, where <target> is' \
 	    '<arch>-linux-<cc>, for example bin/x86_64-linux-gcc/debug/. Goals run in order.' \
+	    'Tab completion: source $(SCRIPTS_DIR)/shell-completion.sh in Bash or Zsh.' \
 	    $(MK_HELP_PROGS)
 
 list:
 	@printf '%s\n' $(PROGRAMS)
+
+completion-list:
+	@printf '%s\n' $(MK_STANDARD_GOALS) $(PROGRAMS) $(EXTRA_COMPLETION_GOALS) \
+	    PROFILE=debug PROFILE=release SANITIZE=address,undefined \
+	    CROSS_COMPILE= LLVM=0 LLVM=1 CC= EMULATOR= $(EXTRA_COMPLETION_OPTIONS)
 
 endif

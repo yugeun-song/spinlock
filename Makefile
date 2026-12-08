@@ -33,6 +33,8 @@ EXTRA_HELP_VARIABLES := \
 	'  ARCH_LSE=0|1           aarch64: 1 uses v8.1 LSE (-march=armv8.1-a), 0 uses LL/SC' \
 	'                         (-march=armv8-a, default); run make clean after changing'
 
+EXTRA_COMPLETION_OPTIONS := ARCH_LSE=0 ARCH_LSE=1
+
 include build.mk
 
 ifneq ($(MK_ARCH),)

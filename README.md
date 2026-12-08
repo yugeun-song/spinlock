@@ -26,6 +26,11 @@ Built binaries go to `bin/<arch>-linux-<cc>/<mode>/{spinlock_test,spinlock_check
 
 ## Build and run
 
+Run `source scripts/shell-completion.sh` in Bash or Zsh from the repository,
+then use Tab after `make` for goals, build targets and options such as
+`PROFILE=`. Use `make help` for command descriptions.
+
+
 ```bash
 make                                            # debug and sanitize builds (one job per CPU)
 make release                                    # -O2, hardened, PIE, LTO (use for benchmarks)

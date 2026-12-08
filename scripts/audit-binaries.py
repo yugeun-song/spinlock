@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Check that every built ELF program matches the target and mode of the directory it sits in.
+"""Check ELF programs in the debug, sanitize and release directories.
 
 Each bin/<arch>-<os>-<cc>/<mode>/ directory holds a programs.json that the build writes: the
 sanitizer list of the build and, per program, whether it links statically, without the C
 library, or without gprof instrumentation. The checks follow from those facts, so no program
-name is known here.
+name is known here. When both layouts exist, the nested profile manifest takes priority.
 """
 
 import json
