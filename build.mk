@@ -186,14 +186,6 @@ endif
 endif
 
 MK_TARGET := $(MK_ARCH)-linux-$(MK_FAMILY)
-MK_LINK_OK := $(shell \
-    work=$$(mktemp -d) || exit 1; \
-    trap 'rm -f "$$work/probe"; rmdir "$$work"' EXIT; \
-    printf '%s\n' '#include <stdio.h>' 'int main(void) { return puts("") == EOF; }' | \
-        $(CC) $(CFLAGS) -std=$(STD) -x c - -x none $(LDFLAGS) -o "$$work/probe" >&2 && echo yes)
-ifneq ($(MK_LINK_OK),yes)
-$(error cannot build $(MK_TARGET) with CC=$(CC). The compile/link probe above reports the missing or incompatible tool, headers, startup files or libraries)
-endif
 MK_CC_PATH := $(shell command -v $(firstword $(CC)) 2> /dev/null)
 MK_CC_HASH := $(shell printf '%s\n' '$(CC)' '$(CFLAGS)' '$(LDFLAGS)' | md5sum | cut -c1-8)
 MK_PROBE := $(BUILD_DIR)/$(MK_TARGET)/probe-$(MK_CC_HASH).mk

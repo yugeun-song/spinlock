@@ -29,9 +29,8 @@ Built binaries go to `bin/<arch>-linux-<cc>/<mode>/{spinlock_test,spinlock_check
 The default build uses GNU Make's native `CC` (normally `cc`) with the running
 Linux host's architecture. Supply `CROSS_COMPILE=` or a compiler on the command
 line for a different target. `TARGET_ARCH=` can assert the requested architecture.
-The build checks the compiler's actual Linux target and links a C library probe.
-It stops on a target mismatch or when the tools, headers, or libraries cannot
-build that target. An explicit `sanitize` goal also fails if its runtime cannot link.
+The build checks the compiler's actual Linux target, then compiles and links the
+requested sources. A target mismatch or a compiler or linker error stops the build. An explicit `sanitize` goal also fails if its runtime cannot link.
 
 Run `source scripts/shell-completion.sh` in Bash or Zsh from the repository,
 then use Tab after `make` for goals, build targets and options such as
