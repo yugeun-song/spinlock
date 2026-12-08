@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check that every built ELF program matches the target and mode of the directory it sits in.
 
-Each bin/<arch>-<os>-<cc>-<mode>/ directory holds a programs.json that the build writes: the
+Each bin/<arch>-<os>-<cc>/<mode>/ directory holds a programs.json that the build writes: the
 sanitizer list of the build and, per program, whether it links statically, without the C
 library, or without gprof instrumentation. The checks follow from those facts, so no program
 name is known here.
@@ -15,11 +15,7 @@ import sys
 from pathlib import Path
 
 MODES = ('debug', 'sanitize', 'release')
-DIR_RE = re.compile(
-    r'^(?P<arch>[a-z0-9_]+)-(?P<os>[a-z0-9_]+)-(?P<cc>[a-z0-9_]+)-(?P<mode>'
-    + '|'.join(MODES)
-    + r')$'
-)
+TARGET_RE = re.compile(r'(?P<arch>[a-z0-9_]+)-[a-z0-9_]+-(?P<cc>[a-z0-9_]+)')
 MACHINES = {
     'x86_64': ('X86-64', 'ELF64'),
     'aarch64': ('AArch64', 'ELF64'),
@@ -116,6 +112,22 @@ def audit(tool, path, arch, cc, mode, facts, sanitizers):
     return errors
 
 
+def mode_directories(bin_root):
+    for directory in sorted(path for path in bin_root.iterdir() if path.is_dir()):
+        target = TARGET_RE.fullmatch(directory.name)
+        if target:
+            for mode in MODES:
+                path = directory / mode
+                if path.is_dir():
+                    yield path, target['arch'], target['cc'], mode
+            continue
+
+        target_name, _, mode = directory.name.rpartition('-')
+        target = TARGET_RE.fullmatch(target_name)
+        if target and mode in MODES and not (bin_root / target_name / mode / 'programs.json').is_file():
+            yield directory, target['arch'], target['cc'], mode
+
+
 def main():
     bin_root = Path(sys.argv[1] if len(sys.argv) > 1 else 'bin')
     tool = shutil.which('llvm-readelf') or shutil.which('readelf')
@@ -130,13 +142,11 @@ def main():
     failed = 0
     skipped = 0
     stale = 0
-    for mode_dir in sorted(path for path in bin_root.iterdir() if path.is_dir()):
-        match = DIR_RE.match(mode_dir.name)
-        if not match:
-            continue
+    for mode_dir, arch, cc, mode in mode_directories(bin_root):
+        mode_label = mode_dir.relative_to(bin_root).as_posix()
         manifest_path = mode_dir / 'programs.json'
         if not manifest_path.is_file():
-            print(f'{mode_dir.name}: no programs.json; build this mode again to audit it')
+            print(f'{mode_label}: no programs.json; build this mode again to audit it')
             stale += 1
             continue
         manifest = json.loads(manifest_path.read_text())
@@ -154,11 +164,11 @@ def main():
                 continue
             relative = path.relative_to(mode_dir).as_posix()
             facts = facts_by_path.get(relative, {})
-            errors = audit(tool, path, match['arch'], match['cc'], match['mode'], facts, sanitizers)
+            errors = audit(tool, path, arch, cc, mode, facts, sanitizers)
             checked += 1
             if errors:
                 failed += 1
-                print(f'{mode_dir.name}/{relative}: {"; ".join(errors)}')
+                print(f'{mode_label}/{relative}: {"; ".join(errors)}')
 
     skipped_text = f', {skipped} not ELF skipped' if skipped else ''
     if stale:

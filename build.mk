@@ -260,7 +260,7 @@ MK_LDFLAGS_release = $(MK_RELEASE_LDFLAGS_OK) $(MK_LTO_OK)
 
 mk_srcs = $(or $($(1)_SRCS),$(1).c)
 mk_objs = $(addprefix $(BUILD_DIR)/$(MK_TARGET)/$(1)/,$(patsubst %.c,%.o,$(2)))
-mk_bin = $(BIN_DIR)/$(MK_TARGET)-$(1)/$(2)
+mk_bin = $(BIN_DIR)/$(MK_TARGET)/$(1)/$(2)
 mk_ldflags = $(if $($(2)_STATIC),$(filter-out $(MK_STATIC_DROP_$(1)),$(MK_LDFLAGS_$(1))) \
 	-static,$(MK_LDFLAGS_$(1)))
 
@@ -294,7 +294,7 @@ mk_fact = {"path": "$(1)", "c": true, "gprof": true, \
 mk_manifest_entries = $(subst }$(space){,}$(comma)$(newline)    {,$(foreach \
 	p,$(MK_PROGRAMS_$(1)),$(call mk_fact,$(p))))
 define mk_manifest
-$(file >$(BIN_DIR)/$(MK_TARGET)-$(1)/programs.json,{
+$(file >$(BIN_DIR)/$(MK_TARGET)/$(1)/programs.json,{
   "sanitize": "$(SANITIZE)",
   "programs": [
     $(call mk_manifest_entries,$(1))
@@ -312,7 +312,7 @@ all: $(MK_ALL_$(PROFILE)) $(EXTRA_ALL)
 debug: $(foreach p,$(MK_PROGRAMS_debug),$(call mk_bin,debug,$(p))) $(EXTRA_DEBUG)
 	@$(call mk_manifest,debug)
 	@echo "=> debug: $(call mk_count,$(MK_PROGRAMS_debug),program,programs)" \
-	    "in $(BIN_DIR)/$(MK_TARGET)-debug/"
+	    "in $(BIN_DIR)/$(MK_TARGET)/debug/"
 	@$(if $(filter debug,$(MK_GOALS)),$(mk_refresh_compdb))
 
 ifeq ($(MK_SANITIZE_OK),yes)
@@ -322,7 +322,7 @@ sanitize: $(foreach p,$(MK_PROGRAMS_sanitize),$(call mk_bin,sanitize,$(p)))
 	@$(call mk_manifest,sanitize)
 	@echo "=> sanitize ($(SANITIZE)):" \
 	    "$(call mk_count,$(MK_PROGRAMS_sanitize),program,programs)" \
-	    "in $(BIN_DIR)/$(MK_TARGET)-sanitize/$(MK_SANITIZE_STATIC_NOTE)"
+	    "in $(BIN_DIR)/$(MK_TARGET)/sanitize/$(MK_SANITIZE_STATIC_NOTE)"
 	@$(if $(filter sanitize,$(MK_GOALS)),$(mk_refresh_compdb))
 else
 sanitize:
@@ -332,7 +332,7 @@ endif
 release: $(foreach p,$(MK_PROGRAMS_release),$(call mk_bin,release,$(p))) $(EXTRA_RELEASE)
 	@$(call mk_manifest,release)
 	@echo "=> release: $(call mk_count,$(MK_PROGRAMS_release),program,programs)" \
-	    "in $(BIN_DIR)/$(MK_TARGET)-release/"
+	    "in $(BIN_DIR)/$(MK_TARGET)/release/"
 	@$(if $(filter release,$(MK_GOALS)),$(mk_refresh_compdb))
 
 MK_COMPDB_SRCS := $(sort $(LIB_SRCS) $(foreach p,$(PROGRAMS),$(call mk_srcs,$(p))))
@@ -413,7 +413,7 @@ MK_TEST_ENV := ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1
 
 mk_run_tests = $(foreach t,$(TESTS), \
 	echo "=> check ($(1)): $(t)"; \
-	( $(call $(t)_TEST,$(BIN_DIR)/$(MK_TARGET)-$(1),$(if $(MK_CROSS),$(EMULATOR))) ) || \
+	( $(call $(t)_TEST,$(BIN_DIR)/$(MK_TARGET)/$(1),$(if $(MK_CROSS),$(EMULATOR))) ) || \
 	    { echo "=> check ($(1)): $(t) failed"; exit 1; };)
 mk_check_skip = \
 	echo "=> check ($(1)): tests skipped$(comma)" \
@@ -577,8 +577,8 @@ help:
 	    '  EMULATOR=<command>     cross test runner (default qemu-<arch> -L <sysroot>)' \
 	    $(EXTRA_HELP_VARIABLES) \
 	    '' \
-	    'Each mode builds into bin/<target>-<mode>/ from build/<target>/, where <target> is' \
-	    '<arch>-linux-<cc>, for example bin/x86_64-linux-gcc-debug/. Goals run in order.' \
+	    'Each mode builds into bin/<target>/<mode>/ from build/<target>/, where <target> is' \
+	    '<arch>-linux-<cc>, for example bin/x86_64-linux-gcc/debug/. Goals run in order.' \
 	    $(MK_HELP_PROGS)
 
 list:

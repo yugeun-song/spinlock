@@ -33,7 +33,7 @@ SETTLE_SEC: float = 0.3
 # are the wrong job for a spinlock and are not sampled.
 WORKLOAD_RANGE: list[int] = [0, 16, 32, 64, 128, 256, 512, 1024]
 DEFAULT_BENCHMARK_BIN: Path = (
-    Path('./bin') / f'{platform.machine()}-linux-gcc-release' / 'spinlock_test'
+    Path('./bin') / f'{platform.machine()}-linux-gcc' / 'release' / 'spinlock_test'
 )
 CSV_PATH: Path = Path('bench_results.csv')
 PNG_PATH: Path = Path('bench_result.png')
@@ -571,7 +571,7 @@ def main() -> None:
         type=Path,
         default=DEFAULT_BENCHMARK_BIN,
         help="Benchmark executable to run (default: %(default)s, the 'make release' "
-        'build for this host; pass bin/<arch>-linux-clang-release/spinlock_test '
+        'build for this host; pass bin/<arch>-linux-clang/release/spinlock_test '
         "for a 'make release CC=clang' build).",
     )
     parser.add_argument(

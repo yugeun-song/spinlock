@@ -22,7 +22,7 @@ Custom Linux spinlocks written with architecture-specific inline assembly (`x86_
 | `Makefile`, `build.mk` | project config (`Makefile`) and shared Make rules (`build.mk`) |
 | `scripts/` | `audit-binaries.py`, `check-column-limit.py` |
 
-Built binaries go to `bin/<arch>-linux-<cc>-<mode>/{spinlock_test,spinlock_check}` and intermediates to `build/<arch>-linux-<cc>/<mode>/`.
+Built binaries go to `bin/<arch>-linux-<cc>/<mode>/{spinlock_test,spinlock_check}` and intermediates to `build/<arch>-linux-<cc>/<mode>/`.
 
 ## Build and run
 
@@ -55,7 +55,7 @@ All modes compile with `-std=gnu11 -Wall -Wextra -pedantic -Wshadow -Wno-unused-
 - `make check` builds Debug, Sanitize, and Release and runs `spinlock_check` plus a smoke benchmark (`spinlock_test -t 4 -l 0 -i 50000`) in each mode. Cross builds run under `qemu-aarch64 -cpu max -L <sysroot>`. (`SPINLOCK_CHECK_ITERATIONS=<n>` shrinks contended passes, e.g. under Valgrind.)
 - `spinlock_check` verifies an independent `__atomic` overlap detector (first calibrated against a broken no-op lock), exact protected counts across up to 8 threads, idle lock state, alignment, thread-local MCS isolation, backoff overflow bounds, and `SIGABRT` misuse traps in Debug builds.
 - `make audit tidy clangd-check format-check check-column-limit` checks ELF properties, `.clang-tidy` rules, and formatting.
-- Debug profiling workflows (`./bin/x86_64-linux-gcc-debug/spinlock_test`): works directly with `uftrace`, `perf record --call-graph dwarf`, `gdb`, `strace -c`, and `valgrind`.
+- Debug profiling workflows (`./bin/x86_64-linux-gcc/debug/spinlock_test`): works directly with `uftrace`, `perf record --call-graph dwarf`, `gdb`, `strace -c`, and `valgrind`.
 
 Validator summary (x86-64, all five contenders):
 
@@ -74,7 +74,7 @@ Validator summary (x86-64, all five contenders):
 - Passing `NULL` to any lock function faults (`SIGSEGV`). On hybrid CPUs (Intel P/E, Arm big.LITTLE), the harness auto-pins to the fastest core class unless `-C` specifies otherwise.
 
 ```bash
-./bin/x86_64-linux-gcc-release/spinlock_test [options]
+./bin/x86_64-linux-gcc/release/spinlock_test [options]
 ```
 
 | Option | Argument | Description | Default |
