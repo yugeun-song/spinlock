@@ -73,8 +73,7 @@ _project_completion_candidates()
 _project_completion_path_option()
 {
     case "$1" in
-        BARE_SOURCE|BARE_IMAGE|BARE_OUTPUT|BINUTILS|SYSROOT|QEMU_SYSROOT|GDB_SOCKET|\
-        KERNEL|INITRD|FIRMWARE|DISK|KDIR|WSL_DIR|VCTOOLS|WINSDK) return 0 ;;
+        BARE_SOURCE|BARE_OUTPUT|BINUTILS|SYSROOT|KDIR|WSL_DIR|VCTOOLS|WINSDK) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -157,5 +156,17 @@ else
     else
         complete -o default -F _project_bash_completion make
     fi
+fi
+if command -v register-python-argcomplete >/dev/null 2>&1; then
+    _project_completion_shell=bash
+    if [ -n "@{ZSH_VERSION-}" ]; then
+        _project_completion_shell=zsh
+    fi
+    for _project_cli in runtime.py tools.py; do
+        if [ -x "$_project_completion_root/scripts/$_project_cli" ]; then
+            eval "$(register-python-argcomplete --shell "$_project_completion_shell" "./scripts/$_project_cli")"
+        fi
+    done
+    unset _project_cli _project_completion_shell
 fi
 unset _project_completion_root

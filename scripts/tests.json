@@ -1,0 +1,4 @@
+[
+  {"path": "spinlock_check"},
+  {"path": "spinlock_test", "args": ["-t", "4", "-l", "0", "-i", "50000"], "check_lines": "Atomic Count"}
+]

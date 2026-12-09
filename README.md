@@ -47,14 +47,17 @@ Run `source scripts/shell-completion.sh` in Bash or Zsh from the repository,
 then use Tab after `make` for goals, build targets and options such as
 `PROFILE=`. Use `make help` for command descriptions.
 
+With `argcomplete` installed, the same Bash or Zsh script enables Tab completion
+for `./scripts/runtime.py` and `./scripts/tools.py` when run from the checkout.
+
 
 ```bash
 make                                            # debug and sanitize builds (one job per CPU)
 make release                                    # -O2, hardened, PIE, LTO (use for benchmarks)
 make LLVM=1                                     # build with clang + lld
-make CROSS_COMPILE=aarch64-linux-gnu- check     # cross-build and run checks under qemu-aarch64
+make CROSS_COMPILE=aarch64-linux-gnu- check     # cross-build every supported mode
 make clean release CROSS_COMPILE=aarch64-linux-gnu- ARCH_LSE=1  # aarch64 v8.1 LSE atomics
-make index                                      # compile_commands.json, tags, cscope.out
+make compdb                                      # export compiler commands for editor tools
 make help                                       # goals, variables, and programs
 ```
 
@@ -70,13 +73,24 @@ All modes compile with `-std=gnu11 -Wall -Wextra -pedantic -Wshadow -Wno-unused-
 
 ### Goals and variables
 
-`all`, `debug`, `sanitize`, `release`, `check`, `audit`, `index`, `compdb`, `tags`, `cscope`, `clean-index`, `clean`, `distclean`, `format`, `format-check`, `check-column-limit`, `unused`, `tidy`, `clangd-check`, `list`, `help`. Variables: `PROFILE=debug|release`, `SANITIZE=<list>` (default `address,undefined`), `CROSS_COMPILE=<prefix>`, `LLVM=1`, `CC=<compiler>`, `EMULATOR=<command>`, `ARCH_LSE=0|1`.
+`all`, `debug`, `sanitize`, `release`, `check`, `compdb`, `clean`, `distclean`, `list`, `help`. Variables: `PROFILE=debug|release`, `SANITIZE=<list>` (default `address,undefined`), `CROSS_COMPILE=<prefix>`, `LLVM=1`, `CC=<compiler>`, `ARCH_LSE=0|1`.
 
 ## Verification
 
-- `make check` builds Debug, Sanitize, and Release and runs `spinlock_check` plus a smoke benchmark (`spinlock_test -t 4 -l 0 -i 50000`) in each mode. Cross builds run under `qemu-aarch64 -cpu max -L <sysroot>`. (`SPINLOCK_CHECK_ITERATIONS=<n>` shrinks contended passes, e.g. under Valgrind.)
+Build and test in one shell command, or repeat the second command against an
+existing build. Substitute the target reported by Make for the example preset.
+
+```sh
+make check &&
+  python3 scripts/runtime.py test x86_64-linux-gcc
+```
+
+Use `python3 scripts/runtime.py --help` to run or debug one binary. For editor
+indexes, run `make compdb` followed by `python3 scripts/tools.py index`.
+
+- `make check` builds every supported profile. `python3 scripts/runtime.py test x86_64-linux-gcc` runs `spinlock_check` and a smoke benchmark (`spinlock_test -t 4 -l 0 -i 50000`) in each mode. Cross builds run under `qemu-aarch64 -cpu max -L <sysroot>`. (`SPINLOCK_CHECK_ITERATIONS=<n>` shrinks contended passes, e.g. under Valgrind.)
 - `spinlock_check` verifies an independent `__atomic` overlap detector (first calibrated against a broken no-op lock), exact protected counts across up to 8 threads, idle lock state, alignment, thread-local MCS isolation, backoff overflow bounds, and `SIGABRT` misuse traps in Debug builds.
-- `make audit tidy clangd-check format-check check-column-limit` checks ELF properties, `.clang-tidy` rules, and formatting.
+- `python3 scripts/tools.py --help` lists audit, source checks, and editor commands.
 - Debug profiling workflows (`./bin/x86_64-linux-gcc/debug/spinlock_test`): works directly with `uftrace`, `perf record --call-graph dwarf`, `gdb`, `strace -c`, and `valgrind`.
 
 Validator summary (x86-64, all five contenders):
@@ -85,7 +99,7 @@ Validator summary (x86-64, all five contenders):
 |---|---|---|
 | Stress matrix (150 runs, `-C 0-3`) | atomic-count correctness | 150/150 OK |
 | `valgrind --tool=memcheck --leak-check=full` | memory errors / leaks | 0 errors (deliberate `SIGABRT` misuse children report 1,152 B TLS) |
-| ASan + UBSan (`make check SANITIZE=address,undefined`) | memory + UB | clean, 16/16 checks pass |
+| ASan + UBSan (Sanitize build and runtime suite) | memory + UB | clean, 16/16 checks pass |
 | `valgrind drd` / `helgrind` / `TSan` | data races | expected false positives on raw inline-asm locks only; 0 warnings on `pspin`/`pmutex` |
 
 ## Lock disciplines and usage

@@ -19,16 +19,6 @@ PROGRAMS := spinlock_test spinlock_check
 spinlock_test_SRCS := spinlock.c spinlock_test.c main.c
 spinlock_check_SRCS := spinlock.c spinlock_check.c
 
-TESTS := spinlock_check benchmark_smoke
-spinlock_check_TEST = $(2) $(1)/spinlock_check
-benchmark_smoke_TEST = \
-	out=$$($(2) $(1)/spinlock_test -t 4 -l 0 -i 50000) && \
-	total=$$(printf '%s\n' "$$out" | grep -c 'Atomic Count') && \
-	ok=$$(printf '%s\n' "$$out" | grep -c 'Atomic Count.*(OK)$$') && \
-	[ "$$ok" -eq "$$total" ] && \
-	echo "benchmark smoke run passed: $$ok of $$total atomic counts OK" || \
-	{ printf '%s\n' "$$out"; false; }
-
 EXTRA_HELP_VARIABLES := \
 	'  ARCH_LSE=0|1           aarch64: 1 uses v8.1 LSE (-march=armv8.1-a), 0 uses LL/SC' \
 	'                         (-march=armv8-a, default); run make clean after changing'

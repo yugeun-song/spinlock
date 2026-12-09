@@ -32,16 +32,6 @@ STD ?= c99
 BIN_DIR ?= bin
 BUILD_DIR ?= build
 SCRIPTS_DIR ?= scripts
-COLUMN_LIMIT ?= 100
-CTAGS ?= ctags
-CSCOPE ?= cscope
-CLANG_FORMAT ?= clang-format
-CLANG ?= clang
-CPPCHECK ?= cppcheck
-CLANG_TIDY ?= clang-tidy
-CLANGD ?= clangd
-PYTHON3 ?= python3
-
 ifneq ($(words $(filter debug release,$(PROFILE))) $(words $(PROFILE)),1 1)
 $(error PROFILE takes debug or release, not '$(PROFILE)')
 endif
@@ -67,9 +57,9 @@ endif
 %.o: %.c
 %: %.o
 
-MK_STANDARD_GOALS := \
-	all debug sanitize release index compdb tags cscope clean-index clean distclean \
-	unused format format-check check-column-limit check audit tidy clangd-check list help
+MK_STANDARD_GOALS := all debug sanitize release check compdb clean distclean list help
+MK_TOOL_GOALS := index tags cscope clean-index unused format format-check \
+	check-column-limit audit tidy clangd-check
 MK_GOALS := $(or $(MAKECMDGOALS),all)
 MK_ALL_debug := debug sanitize
 MK_ALL_release := release
@@ -92,7 +82,7 @@ run-goals-in-order:
 else
 
 .DEFAULT_GOAL := all
-.PHONY: $(MK_STANDARD_GOALS) $(PROGRAMS) FORCE completion-list
+.PHONY: $(MK_STANDARD_GOALS) $(MK_TOOL_GOALS) $(PROGRAMS) FORCE completion-list
 
 comma := ,
 empty :=
@@ -106,24 +96,7 @@ mk_count = $(words $(1)) $(if $(filter 1,$(words $(1))),$(2),$(3))
 MK_HELP_LIST := 10
 MK_HELP_MORE = $(wordlist 11,$(words $(PROGRAMS)),$(PROGRAMS))
 
-MK_GIT_SRCS := $(shell git ls-files -- '*.c' '*.h' 2> /dev/null)
-MK_FIND_SRCS = $(patsubst ./%,%,$(shell \
-	find . \( -path './.*' -o -path './$(BIN_DIR)' -o -path './$(BUILD_DIR)' \) -prune -o \
-	\( -name '*.[ch]' ! -name '*.mod.c' \) -print 2> /dev/null | sort))
-MK_INDEX_SRCS := $(or $(INDEX_SRCS),$(MK_GIT_SRCS),$(MK_FIND_SRCS))
-MK_FORMAT_SRCS := $(or $(FORMAT_SRCS),$(MK_INDEX_SRCS))
-MK_INDEX_FILES := \
-	compile_commands.json compile_commands.json.tmp tags \
-	cscope.files cscope.out cscope.in.out cscope.po.out
-MK_TOOL_OUTPUTS := \
-	gmon.out perf.data perf.data.old uftrace.data uftrace.data.old core core.[0-9]* \
-	vgcore.[0-9]* callgrind.out.[0-9]* cachegrind.out.[0-9]* massif.out.[0-9]* \
-	helgrind.out.[0-9]* drd.out.[0-9]*
-MK_CACHES := .cache
-
-MK_NO_CC_GOALS := \
-	clean clean-index distclean format format-check check-column-limit audit list help completion-list \
-	tags cscope
+MK_NO_CC_GOALS := clean distclean list help completion-list $(MK_TOOL_GOALS)
 
 ifneq ($(filter-out $(MK_NO_CC_GOALS),$(MK_GOALS)),)
 
@@ -354,11 +327,17 @@ $(foreach p,$(PROGRAMS),$(eval $(p): $(call mk_bin,$(PROFILE),$(p))))
 # Facts that scripts/audit-binaries.py checks each program against, one programs.json per mode.
 mk_bool = $(if $(1),true,false)
 mk_fact = {"path": "$(1)", "c": true, "gprof": $(call mk_bool,$(filter -pg,$(MK_DEBUG_CFLAGS_OK))), \
-	"static": $(call mk_bool,$($(1)_STATIC)), "hosted": true}
+	"static": $(call mk_bool,$($(1)_STATIC)), "hosted": true, "test": $(call mk_bool,$(wildcard $(SCRIPTS_DIR)/tests.json))}
 mk_manifest_entries = $(subst }$(space){,}$(comma)$(newline)    {,$(foreach \
 	p,$(MK_PROGRAMS_$(1)),$(call mk_fact,$(p))))
+MK_FLAG_SYSROOT := $(patsubst --sysroot=%,%,$(filter --sysroot=%,$(CC) $(CFLAGS) $(LDFLAGS)))
+MK_SYSROOT := $(if $(filter-out $(MK_HOST_ARCH),$(MK_ARCH)),$(or $(MK_USER_SYSROOT),$(MK_FLAG_SYSROOT),$(shell \
+	$(MK_USER_CC) -print-sysroot 2> /dev/null)))
+
 define mk_manifest
 $(file >$(BIN_DIR)/$(MK_TARGET)/$(1)/programs.json,{
+  "compiler": $(call mk_json_arg,$(shell command -v $(firstword $(CC)))),
+  "sysroot": $(call mk_json_arg,$(MK_SYSROOT)),
   "sanitize": "$(SANITIZE)",
   "programs": [
     $(call mk_manifest_entries,$(1))
@@ -448,166 +427,27 @@ compile_commands.json: $(MK_PROBE) FORCE
 
 FORCE:
 
-MK_UNUSED_DEFS = $(filter -D% -U%,$(MK_CFLAGS_$(PROFILE)))
-
-unused:
-	@if command -v $(CLANG) > /dev/null 2>&1; then \
-	    echo "=> unused (clang): -Wunused -Wunused-parameter -Wunused-macros over" \
-	        "$(call mk_count,$(MK_COMPDB_SRCS),source,sources) with $(PROFILE) defs"; \
-	    for s in $(MK_COMPDB_SRCS); do \
-	        $(CLANG) -fsyntax-only $(MK_COMMON_CFLAGS) $(MK_UNUSED_DEFS) -Wno-everything \
-	            -Wunused -Wunused-parameter -Wunused-macros $$s; \
-	    done; \
-	else \
-	    echo "=> unused (clang): skipped, $(CLANG) not found"; \
-	fi
-	@if command -v $(CPPCHECK) > /dev/null 2>&1; then \
-	    echo "=> unused (cppcheck): unusedFunction over" \
-	        "$(call mk_count,$(MK_COMPDB_SRCS),source,sources)"; \
-	    $(CPPCHECK) --std=$(patsubst gnu%,c%,$(STD)) --enable=unusedFunction --quiet \
-	        $(CPPFLAGS_EXTRA) $(MK_UNUSED_DEFS) \
-	        --template='{file}:{line}:{column}: {severity}: {message} [{id}]' \
-	        $(MK_COMPDB_SRCS) 2>&1 | grep '\[unusedFunction\]' || true; \
-	else \
-	    echo "=> unused (cppcheck): skipped, $(CPPCHECK) not found"; \
-	fi
-
-MK_CROSS := $(if $(and $(filter Linux,$(MK_HOST_OS)),$(filter $(MK_HOST_ARCH),$(MK_ARCH))),,yes)
-MK_FLAG_SYSROOT := $(patsubst --sysroot=%,%,$(filter --sysroot=%,$(CC) $(CFLAGS) $(LDFLAGS)))
-MK_SYSROOT := $(if $(MK_CROSS),$(or $(MK_USER_SYSROOT),$(MK_FLAG_SYSROOT),$(shell \
-	$(MK_USER_CC) -print-sysroot 2> /dev/null)))
-MK_QEMU := $(if $(MK_CROSS),$(shell command -v qemu-$(MK_ARCH) 2> /dev/null))
-EMULATOR ?= $(if $(MK_QEMU),qemu-$(MK_ARCH) -cpu max$(if $(MK_SYSROOT), -L $(call mk_shell_quote,$(MK_SYSROOT))))
-MK_CAN_RUN := $(if $(MK_CROSS),$(if $(EMULATOR),yes),yes)
 MK_CHECK_MODES := debug $(if $(filter yes,$(MK_SANITIZE_OK)),sanitize) release
-MK_TEST_ENV := ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1
-
-mk_run_tests = $(foreach t,$(TESTS), \
-	echo "=> check ($(1)): $(t)"; \
-	( $(call $(t)_TEST,$(BIN_DIR)/$(MK_TARGET)/$(1),$(if $(MK_CROSS),$(EMULATOR))) ) || \
-	    { echo "=> check ($(1)): $(t) failed"; exit 1; };)
-mk_check_skip = \
-	echo "=> check ($(1)): tests skipped$(comma)" \
-	    "no qemu-$(MK_ARCH) to run $(MK_ARCH) programs on $(MK_HOST_ARCH)";
-mk_check_mode = \
-	$(MAKE) --no-print-directory $(1); \
-	$(if $(TESTS),$(if $(MK_CAN_RUN),$(call mk_run_tests,$(1)),$(call mk_check_skip,$(1))), \
-	    echo "=> check ($(1)): no tests defined";)
-
-MK_CHECK_MODES_TEXT := $(subst $(space),$(comma)$(space),$(strip $(MK_CHECK_MODES)))
-MK_CHECK_SUMMARY := $(if $(and $(TESTS),$(MK_CAN_RUN)),the $(MK_CHECK_MODES_TEXT) tests passed, \
-	built every mode$(comma) no tests run)
 
 check:
-	@set -e; export $(MK_TEST_ENV); \
-	$(foreach m,$(MK_CHECK_MODES),$(call mk_check_mode,$(m))) \
+	@set -e; \
+	$(foreach m,$(MK_CHECK_MODES),$(MAKE) --no-print-directory $(m);) \
 	$(if $(filter yes,$(MK_SANITIZE_OK)),, \
 	    echo "=> check (sanitize): skipped$(comma) $(CC) cannot link -fsanitize=$(SANITIZE)";) \
-	echo "=> check: $(MK_CHECK_SUMMARY)"
-
-MK_CLANG_DIR = $(BUILD_DIR)/$(MK_TARGET)/$(PROFILE)-compdb
-MK_TIDY_DROP := -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling
-MK_TIDY_DEFAULT := clang-analyzer-*$(comma)clang-diagnostic-*$(comma)$(MK_TIDY_DROP)
-MK_TIDY_CHECKS := $(if $(wildcard .clang-tidy),,--checks=$(MK_TIDY_DEFAULT))
-MK_TIDY_DEFAULT_LABEL := clang-analyzer-* and clang-diagnostic-*
-MK_TIDY_LABEL := $(if $(MK_TIDY_CHECKS),$(MK_TIDY_DEFAULT_LABEL),the checks of .clang-tidy)
-MK_HEADERS := $(or $(CLANGD_HEADERS),$(filter %.h,$(MK_INDEX_SRCS)))
-
-mk_clang_compdb = $(shell mkdir -p $(MK_CLANG_DIR))$(call \
-	mk_write_compdb_to,$(MK_CLANG_DIR)/compile_commands.json,$(MK_CLANG_DROP))
-
-tidy:
-	@command -v $(CLANG_TIDY) > /dev/null 2>&1 || \
-	    { echo "=> tidy: $(CLANG_TIDY) not found"; exit 1; }
-	@$(mk_clang_compdb)
-	@echo "=> tidy: $(MK_TIDY_LABEL) over" \
-	    "$(call mk_count,$(MK_COMPDB_SRCS),source,sources) with the $(PROFILE) flags"
-	@$(CLANG_TIDY) -p $(MK_CLANG_DIR) --quiet --extra-arg=-Wno-language-extension-token \
-	    $(if $(MK_TIDY_CHECKS),'$(MK_TIDY_CHECKS)') \
-	    $(MK_COMPDB_SRCS) || { echo "=> tidy: clang-tidy reported errors"; exit 1; }
-	@echo "=> tidy: no errors"
-
-clangd-check:
-	@command -v $(CLANGD) > /dev/null 2>&1 || \
-	    { echo "=> clangd-check: $(CLANGD) not found"; exit 1; }
-	@$(mk_clang_compdb)
-	@echo "=> clangd-check: clangd over" \
-	    "$(call mk_count,$(MK_COMPDB_SRCS) $(MK_HEADERS),file,files) with the $(PROFILE) flags"
-	@errors=0; \
-	for file in $(MK_COMPDB_SRCS) $(MK_HEADERS); do \
-	    found=$$($(CLANGD) --compile-commands-dir=$(MK_CLANG_DIR) --check=$$file 2>&1 | \
-	        grep 'E\[' | grep -v -e 'tweak:' -e 'Failed to resolve URI' || true); \
-	    if [ -n "$$found" ]; then \
-	        echo "$$file:"; \
-	        printf '%s\n' "$$found" | sed 's/^/  /'; \
-	        errors=$$((errors + $$(printf '%s\n' "$$found" | wc -l))); \
-	    fi; \
-	done; \
-	if [ $$errors -gt 0 ]; then \
-	    echo "=> clangd-check: clangd reported $$errors errors"; \
-	    exit 1; \
-	fi
-	@echo "=> clangd-check: no errors"
+	echo "=> check: built every supported mode"
 
 endif
 
-index: compdb tags cscope
-
-tags:
-	@if command -v $(CTAGS) > /dev/null 2>&1; then \
-	    $(CTAGS) -f tags $(MK_INDEX_SRCS) $(EXTRA_INDEX_SRCS) && \
-	    echo "=> tags: $(call mk_count,$(MK_INDEX_SRCS) $(EXTRA_INDEX_SRCS),file,files)"; \
-	else \
-	    echo "=> tags: skipped, $(CTAGS) not found"; \
-	fi
-
-cscope:
-	@if command -v $(CSCOPE) > /dev/null 2>&1; then \
-	    printf '%s\n' $(MK_INDEX_SRCS) $(EXTRA_INDEX_SRCS) > cscope.files && \
-	    $(CSCOPE) -bkqu -i cscope.files && \
-	    echo "=> cscope.out:" \
-	        "$(call mk_count,$(MK_INDEX_SRCS) $(EXTRA_INDEX_SRCS),file,files)"; \
-	else \
-	    echo "=> cscope.out: skipped, $(CSCOPE) not found"; \
-	fi
-
-clean-index: $(EXTRA_CLEAN_INDEX)
-	@rm -f $(MK_INDEX_FILES)
-	@echo "=> clean-index: removed compile_commands.json, tags and cscope.*"
+$(MK_TOOL_GOALS):
+	@echo "=> $@ moved to $(SCRIPTS_DIR)/tools.py; see its --help" >&2
+	@exit 1
 
 clean: $(EXTRA_CLEAN)
 	@rm -rf $(BIN_DIR) $(BUILD_DIR)
 	@echo "=> clean: removed $(BIN_DIR)/ and $(BUILD_DIR)/"
 
-distclean: clean clean-index $(EXTRA_DISTCLEAN)
-	@rm -rf $(MK_TOOL_OUTPUTS) $(MK_CACHES)
-	@echo "=> distclean: removed tool outputs (gmon.out, perf.data, uftrace.data," \
-	    "core, valgrind) and $(MK_CACHES)/"
-
-format:
-	@$(CLANG_FORMAT) -i $(MK_FORMAT_SRCS)
-	@echo "=> format: $(call mk_count,$(MK_FORMAT_SRCS),file,files) formatted in place"
-
-format-check:
-	@$(CLANG_FORMAT) --dry-run --Werror $(MK_FORMAT_SRCS)
-	@echo "=> format-check: $(call mk_count,$(MK_FORMAT_SRCS),file,files) already formatted"
-
-check-column-limit:
-	@if ! command -v $(PYTHON3) > /dev/null 2>&1; then \
-	    echo "=> check-column-limit: skipped, $(PYTHON3) not found"; \
-	elif ! command -v $(CLANG_FORMAT) > /dev/null 2>&1; then \
-	    echo "=> check-column-limit: skipped, $(CLANG_FORMAT) not found"; \
-	else \
-	    $(PYTHON3) -I $(SCRIPTS_DIR)/check-column-limit.py '$(COLUMN_LIMIT)' $(CLANG_FORMAT) \
-	        $(MK_FORMAT_SRCS); \
-	fi
-
-audit:
-	@if command -v $(PYTHON3) > /dev/null 2>&1; then \
-	    $(PYTHON3) -I $(SCRIPTS_DIR)/audit-binaries.py $(BIN_DIR); \
-	else \
-	    echo "=> audit: skipped, $(PYTHON3) not found"; \
-	fi
+distclean: clean $(EXTRA_DISTCLEAN)
+	@rm -f compile_commands.json compile_commands.json.tmp
 
 MK_HELP_PROGS = $(if $(PROGRAMS),'' 'programs ($(words $(PROGRAMS))):' \
 	$(foreach p,$(wordlist 1,$(MK_HELP_LIST),$(PROGRAMS)),'  $(p)') \
@@ -622,37 +462,29 @@ help:
 	    '  debug         -O0, full debug info, gprof with GCC, no default hardening, no PIE' \
 	    '  sanitize      the debug flags plus -fsanitize=SANITIZE' \
 	    '  release       -O2, hardened, PIE, link-time optimization (LTO)' \
-	    '  index         compile_commands.json with the PROFILE flags, tags and cscope.out' \
-	    '  compdb        compile_commands.json only (tags and cscope make the other two)' \
-	    '  clean-index   remove compile_commands.json, tags and cscope.*' \
+	    '  check         build every mode supported by the toolchain' \
+	    '  compdb        export the compile commands for the selected profile' \
 	    '  clean         remove bin/ and build/' \
-	    '  distclean     clean, clean-index, tool outputs and .cache/' \
-	    '  unused        unused diagnostics (clang) and unused functions (cppcheck)' \
-	    '  format        clang-format sources in place (format-check only checks)' \
-	    '  check-column-limit' \
-	    '                lines over $(COLUMN_LIMIT) columns (tab stops from .clang-format)' \
-	    '  check         build every mode and run tests (cross builds under EMULATOR)' \
-	    '  audit         verify built binaries match target and mode (audit-binaries.py)' \
-	    '  tidy          clang-tidy over every source with the PROFILE flags' \
-	    '  clangd-check  clangd parses every source and header and prints its errors' \
+	    '  distclean     also remove the generated compile database' \
 	    '  list          print every program' \
 	    $(EXTRA_HELP_GOALS) \
 	    '  help          print this help' \
 	    '' \
 	    'variables:' \
-	    '  PROFILE=debug|release  mode for all, index, unused, tidy, clangd-check (debug)' \
+	    '  PROFILE=debug|release  mode for all and compdb (debug)' \
 	    '  SANITIZE=<list>        sanitizers, comma-separated (default address,undefined)' \
 	    '  CROSS_COMPILE=<prefix> cross toolchain prefix, e.g. aarch64-linux-gnu- (gcc)' \
 	    '  LLVM=1                 clang and lld; with CROSS_COMPILE, its target and sysroot' \
-	    '  SYSROOT=<dir>          headers and libraries for user programs and QEMU user mode' \
+	    '  SYSROOT=<dir>          headers and libraries for the target' \
 	    '  CC=<compiler>          default: host cc; name a compiler to override it' \
 	    '  TARGET_ARCH=<arch>     verify the architecture named here against the compiler' \
-	    '  EMULATOR=<command>     cross test runner (default qemu-<arch> -L <sysroot>)' \
 	    $(EXTRA_HELP_VARIABLES) \
 	    '' \
 	    'Each mode builds into bin/<target>/<mode>/ from build/<target>/, where <target> is' \
 	    '<arch>-linux-<cc>, for example bin/x86_64-linux-gcc/debug/. Goals run in order.' \
 	    'Tab completion: source $(SCRIPTS_DIR)/shell-completion.sh in Bash or Zsh.' \
+	    'Run or test built programs with $(SCRIPTS_DIR)/runtime.py.' \
+	    'Inspect sources and binaries with $(SCRIPTS_DIR)/tools.py.' \
 	    $(MK_HELP_PROGS)
 
 list:
@@ -661,6 +493,6 @@ list:
 completion-list:
 	@printf '%s\n' $(MK_STANDARD_GOALS) $(PROGRAMS) $(EXTRA_COMPLETION_GOALS) \
 	    PROFILE=debug PROFILE=release SANITIZE=address,undefined \
-	    CROSS_COMPILE= LLVM=0 LLVM=1 CC= SYSROOT= TARGET_ARCH= EMULATOR= $(EXTRA_COMPLETION_OPTIONS)
+	    CROSS_COMPILE= LLVM=0 LLVM=1 CC= SYSROOT= TARGET_ARCH= $(EXTRA_COMPLETION_OPTIONS)
 
 endif
